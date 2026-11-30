@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import ReactECharts from 'echarts-for-react';
 import {
-  Activity, ArrowUpRight, Briefcase, Calendar, CheckCircle2, Clock,
+  Activity, AlertTriangle, ArrowUpRight, Briefcase, Calendar, CheckCircle2, Clock,
   ExternalLink, FileText, Landmark, Plus, Receipt,
   ShieldCheck, ShoppingCart, TrendingUp, Users, Wallet, Zap,
 } from 'lucide-react';
@@ -102,6 +102,7 @@ export function DashboardPage() {
   const zatcaStatusQ = useQuery({ queryKey: ['/zatca/status', 'dashboard-summary'], queryFn: () => api.get<any>('/zatca/status') });
   const payRunsQ = useQuery({ queryKey: ['/payroll-runs', 'dashboard-summary'], queryFn: () => api.get<any>('/payroll-runs') });
   const custodiesListQ = useQuery({ queryKey: ['/custodies', 'dashboard-summary'], queryFn: () => api.get<any>('/custodies') });
+  const hrAlertsQ = useQuery({ queryKey: ['/hr/alerts', 'dashboard-summary'], queryFn: () => api.get<any>('/hr/alerts') });
 
   // Current Period
   const current = periods.data?.find((p) => !p.isAdjustmentPeriod && p.startDate <= today() && p.endDate >= today());
@@ -154,17 +155,30 @@ export function DashboardPage() {
   const effectiveNetProfit = effectiveRevenue - effectiveDirectCost;
   const marginPct = effectiveRevenue > 0 ? Number(((effectiveNetProfit / effectiveRevenue) * 100).toFixed(1)) : 0;
 
-  // Honest Workforce & Operation Card Counts
+  // Honest Workforce & Operation Card Counts (deduplicated per unique employee so multi-project splits never inflate headcount!)
   const totalEmployees = Number(emps.data?.meta?.total ?? emps.data?.items?.length ?? emps.data?.data?.length ?? 0);
   const totalProjects = Number(prjs.data?.meta?.total ?? prjs.data?.items?.length ?? prjs.data?.data?.length ?? 0);
   const assignedRows = useMemo(() => allocRows.filter((r: any) => Boolean(r.projectId)), [allocRows]);
   const benchRows = useMemo(() => allocRows.filter((r: any) => !r.projectId), [allocRows]);
-  const billedCardsCount = useMemo(
-    () => assignedRows.filter((r: any) => Boolean(r.invoiceId || r.invoiceStatus === 'POSTED' || r.invoiceStatus === 'PAID' || r.isInvoiced || Number(r.invoicedAmount) > 0)).length,
+  const assignedEmployeesCount = useMemo(
+    () => new Set(assignedRows.map((r: any) => r.employeeId || r.employeeCode)).size,
     [assignedRows],
   );
-  const activeAssignedCount = Math.max(0, assignedRows.length - billedCardsCount);
-  const benchCount = benchRows.length > 0 ? benchRows.length : Math.max(0, totalEmployees - assignedRows.length);
+  const billedCardsCount = useMemo(
+    () =>
+      new Set(
+        assignedRows
+          .filter((r: any) => Boolean(r.invoiceId || r.invoiceStatus === 'POSTED' || r.invoiceStatus === 'PAID' || r.isInvoiced || Number(r.invoicedAmount) > 0))
+          .map((r: any) => r.employeeId || r.employeeCode),
+      ).size,
+    [assignedRows],
+  );
+  const activeAssignedCount = Math.max(0, assignedEmployeesCount - billedCardsCount);
+  const benchUniqueCount = useMemo(
+    () => new Set(benchRows.map((r: any) => r.employeeId || r.employeeCode)).size,
+    [benchRows],
+  );
+  const benchCount = benchUniqueCount > 0 ? benchUniqueCount : Math.max(0, totalEmployees - assignedEmployeesCount);
   const totalOperationPool = billedCardsCount + activeAssignedCount + benchCount;
 
   const pctOfPool = (n: number) => (totalOperationPool > 0 ? Math.round((n / totalOperationPool) * 100) : 0);
@@ -601,12 +615,12 @@ export function DashboardPage() {
           label: {
             show: true,
             position: 'center',
-            formatter: `{val|${allocRows.length}}\n{sub|كروت مفعلة}`,
+            formatter: `{val|${assignedEmployeesCount}}\n{sub|كادر مخصص}`,
             rich: {
               val: {
                 fontSize: 30,
                 fontWeight: '900',
-                color: allocRows.length > 0 ? '#10b981' : isDark ? '#94a3b8' : '#64748b',
+                color: assignedEmployeesCount > 0 ? '#10b981' : isDark ? '#94a3b8' : '#64748b',
                 fontFamily: "'Inter', monospace",
               },
               sub: { fontSize: 11, fontWeight: '700', fontFamily: CHART_FONT, color: axisLabelColor, padding: [4, 0, 0, 0] },
@@ -834,7 +848,13 @@ export function DashboardPage() {
               صافي الإيرادات التعاقدية والمفوترة (قبل الضريبة)
             </span>
             <span className="shrink-0 rounded-lg bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 px-2 py-0.5 text-[11px] font-bold font-mono">
-              {effectiveRevenue > 0 ? 'متطابق 100%' : '0.0%'}
+              {effectiveRevenue <= 0
+                ? '0.0%'
+                : invoicesNetRevenue <= 0
+                ? 'تعاقدي بانتظار الفوترة'
+                : Math.abs(invoicesNetRevenue - effectiveRevenue) < 1
+                ? 'مفوتر بالكامل 100%'
+                : `مفوتر ${Math.round((invoicesNetRevenue / effectiveRevenue) * 100)}%`}
             </span>
           </div>
           <div className="text-3xl font-extrabold text-slate-900 dark:text-white mt-2.5 tracking-tight leading-normal">
@@ -892,8 +912,8 @@ export function DashboardPage() {
             </Link>
           </div>
           <div className="text-3xl font-extrabold text-indigo-700 dark:text-indigo-300 mt-2.5 tracking-tight leading-normal">
-            <span className="num font-mono">{allocRows.length}</span>{' '}
-            <span className="text-xs font-bold text-slate-500 dark:text-slate-400">كادر مخصص</span>
+            <span className="num font-mono">{assignedEmployeesCount}</span>{' '}
+            <span className="text-xs font-bold text-slate-500 dark:text-slate-400">كادر مخصص ({assignedRows.length} تخصيص)</span>
           </div>
           <div className="text-xs font-medium text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
             إجمالي الموظفين: <span className="num font-mono font-bold text-slate-900 dark:text-white">{totalEmployees}</span> | جاهز للإعارة (Bench): <span className="num font-mono font-bold text-slate-900 dark:text-white">{benchCount}</span>
@@ -901,6 +921,37 @@ export function DashboardPage() {
           <Sparkline color="cyan" points={staffSpark} />
         </div>
       </div>
+
+      {/* HR Operational Alerts Strip (Contracts, Iqama, Probation, Pending Leaves, Bench) */}
+      {(hrAlertsQ.data?.items?.length ?? 0) > 0 && (
+        <div className="card p-3.5 border-amber-300/80 dark:border-amber-700/50 bg-amber-50/60 dark:bg-amber-950/20 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs font-extrabold text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="size-4 text-amber-600 shrink-0" />
+            <span>تنبيهات الموارد البشرية والتشغيل ({hrAlertsQ.data.totalAlerts})</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 flex-1">
+            {hrAlertsQ.data.items.slice(0, 4).map((al: any) => (
+              <Link
+                key={al.id}
+                to={al.link}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition hover:brightness-95 ${
+                  al.severity === 'HIGH'
+                    ? 'border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-700/60 dark:bg-rose-950/40 dark:text-rose-300'
+                    : al.severity === 'MEDIUM'
+                    ? 'border-amber-300 bg-white text-amber-800 dark:border-amber-700/60 dark:bg-slate-900 dark:text-amber-300'
+                    : 'border-sky-300 bg-sky-50 text-sky-800 dark:border-sky-700/60 dark:bg-sky-950/40 dark:text-sky-300'
+                }`}
+                title={al.detail}
+              >
+                <span>{al.title}</span>
+              </Link>
+            ))}
+          </div>
+          <Link to="/hr/leaves" className="text-[11px] font-bold text-brand-700 dark:text-brand-300 hover:underline shrink-0">
+            مركز الإجازات والالتزامات ←
+          </Link>
+        </div>
+      )}
 
       {/* ── 3) Visual Hero Section: Weekly Curved Area Chart + Operations Donut ── */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">

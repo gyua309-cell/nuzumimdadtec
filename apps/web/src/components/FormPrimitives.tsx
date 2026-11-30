@@ -122,7 +122,21 @@ export function ErpModalShell({
   return createPortal(
     <div
       className="fixed inset-0 z-[9999] flex flex-col items-center justify-center p-2 sm:p-4 lg:p-6 bg-slate-950/75 backdrop-blur-sm animate-fade-in"
-      onMouseDown={attemptClose}
+      onMouseDown={(e) => {
+        const targetEl = e.target as HTMLElement | null;
+        const fromPortal = Boolean(targetEl?.closest?.('[data-erp-portal="true"]'));
+        (e.currentTarget as HTMLElement).dataset.backdropDown =
+          !fromPortal && e.target === e.currentTarget ? '1' : '0';
+      }}
+      onClick={(e) => {
+        const cur = e.currentTarget as HTMLElement;
+        const startedOnBackdrop = cur.dataset.backdropDown === '1';
+        cur.dataset.backdropDown = '0';
+        const targetEl = e.target as HTMLElement | null;
+        if (startedOnBackdrop && e.target === e.currentTarget && !targetEl?.closest?.('[data-erp-portal="true"]')) {
+          attemptClose();
+        }
+      }}
       role="presentation"
     >
       <div

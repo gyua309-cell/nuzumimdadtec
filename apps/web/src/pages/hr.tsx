@@ -4,11 +4,14 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
+  Award,
   BarChart3,
   Briefcase,
   Building2,
+  Calendar,
   CheckCircle2,
   Download,
+  FileText,
   FileUp,
   FolderPlus,
   Landmark,
@@ -32,7 +35,7 @@ import { api, Page } from '../lib/api';
 import { useBaseCurrency } from '../lib/auth';
 import { date, dateTime, money, today } from '../lib/format';
 import { normalizePricingBasis } from '../lib/fallback-engine';
-import { DOC_TYPE, EMPLOYEE_STATUS, EMPLOYMENT_TYPE, opts } from '../lib/labels';
+import { DOC_TYPE, EMPLOYEE_STATUS, EMPLOYMENT_TYPE, LEAVE_STATUS, LEAVE_TYPE, opts } from '../lib/labels';
 import { ExportEngine } from '../engine/export-engine';
 import { ActiveBadge, cleanPayload, CrudPage, CsvImportModal, EntityForm, FieldDef, fieldErrors, validateFormFields } from '../components/CrudPage';
 import { ExecutiveBarChart, ExecutiveChartCard, ExecutiveDonutChart } from '../components/ExecutiveCharts';
@@ -44,6 +47,7 @@ import {
   ActionGroup,
   AddButton,
   Badge,
+  ConfirmDialog,
   Drawer,
   EmptyState,
   ErrorState,
@@ -62,19 +66,23 @@ import {
 export const PositionsPage = () => (
   <CrudPage
     title="الوظائف"
-    subtitle="المسميات الوظيفية المستخدمة في تنسيب الموظفين."
+    subtitle="المسميات الوظيفية والدرجات والتبعية الإدارية المستخدمة في تسكين الموظفين."
     path="/positions"
     entityLabel="وظيفة"
     columns={[
       { key: 'code', label: 'الرمز', className: 'num text-start' },
       { key: 'titleAr', label: 'المسمى' },
       { key: 'titleEn', label: 'المسمى (EN)' },
+      { key: 'departmentName', label: 'الإدارة / القسم' },
+      { key: 'gradeLevel', label: 'الدرجة الوظيفية' },
       { key: 'isActive', label: 'الحالة', render: (r) => <ActiveBadge v={r.isActive} /> },
     ]}
     fields={[
       { name: 'code', label: 'الرمز', type: 'text', required: true, ltr: true, createOnly: true },
       { name: 'titleAr', label: 'المسمى بالعربية', type: 'text', required: true },
       { name: 'titleEn', label: 'المسمى بالإنجليزية', type: 'text', ltr: true },
+      { name: 'departmentId', label: 'الإدارة / القسم', type: 'ref', ref: REF.department },
+      { name: 'gradeLevel', label: 'الدرجة / المستوى الوظيفي', type: 'text', placeholder: 'مثال: G4 / Senior' },
       { name: 'isActive', label: 'نشطة', type: 'bool', default: true },
     ]}
   />
@@ -95,7 +103,10 @@ export const employeeFields: FieldDef[] = [
   { name: 'phone', label: 'الهاتف', type: 'tel', ltr: true, icon: <Phone className="size-3.5" />, section: 'بيانات الاتصال', placeholder: '+966 5x xxx xxxx' },
   { name: 'employmentType', label: 'نوع التعاقد', type: 'select', options: opts(EMPLOYMENT_TYPE), default: 'FULL_TIME', required: true, section: 'بيانات التوظيف والعقد والتسعير', sectionIcon: <Briefcase className="size-4" /> },
   { name: 'hireDate', label: 'تاريخ التعيين', type: 'date', required: true, default: today(), section: 'بيانات التوظيف والعقد والتسعير' },
-  { name: 'terminationDate', label: 'تاريخ الخروج إن وجد', type: 'date', hint: 'يُحتسب الراتب والتكلفة بالتناسب حتى تاريخ الخروج (Sec 3)', section: 'بيانات التوظيف والعقد والتسعير' },
+  { name: 'terminationDate', label: 'تاريخ الخروج إن وجد', type: 'date', hint: 'يُحتسب الراتب والتكلفة بالتناسب حتى تاريخ الخروج', section: 'بيانات التوظيف والعقد والتسعير' },
+  { name: 'contractEndDate', label: 'تاريخ انتهاء العقد', type: 'date', section: 'بيانات التوظيف والعقد والتسعير' },
+  { name: 'probationEndDate', label: 'نهاية فترة التجربة', type: 'date', section: 'بيانات التوظيف والعقد والتسعير' },
+  { name: 'iqamaExpiryDate', label: 'انتهاء الهوية / الإقامة', type: 'date', section: 'بيانات التوظيف والعقد والتسعير' },
   { name: 'workCalendarId', label: 'تقويم العمل', type: 'ref', ref: REF.calendar, section: 'بيانات التوظيف والعقد والتسعير' },
   { name: 'isBillableResource', label: 'مورد قابل للفوترة للعميل', type: 'bool', default: true, section: 'بيانات التوظيف والعقد والتسعير' },
   { name: 'defaultBillingRate', label: 'سعر بيع الخدمة الافتراضي للعميل', type: 'decimal', default: '1500', hint: 'سعر الخدمة اليومي أو الشهري المحسوب على العميل', section: 'بيانات التوظيف والعقد والتسعير' },
@@ -134,6 +145,8 @@ export function EmployeesPage() {
   const [creating, setCreating] = useState(false);
   const [importingOpen, setImportingOpen] = useState(false);
   const [assignModalEmp, setAssignModalEmp] = useState<any | null>(null);
+  const [delEmpTarget, setDelEmpTarget] = useState<any | null>(null);
+  const [delEmpBusy, setDelEmpBusy] = useState(false);
   const [form, setForm] = useState<Record<string, any>>({
     employmentType: 'FULL_TIME',
     isBillableResource: true,
@@ -158,6 +171,10 @@ export function EmployeesPage() {
     queryKey: ['/employees', page, search, status],
     queryFn: () => api.get<Page<any>>('/employees', { page, pageSize: 50, q: search, status }),
   });
+  const hrAlertsQ = useQuery({
+    queryKey: ['/hr/alerts', 'employees-page'],
+    queryFn: () => api.get<any>('/hr/alerts'),
+  });
 
   const hireFields: FieldDef[] = useMemo(() => [
     { name: 'code', label: 'الرقم الوظيفي (تلقائي إن تُرك فارغاً)', type: 'text', ltr: true, section: 'البيانات الشخصية', sectionIcon: <User className="size-4" />, placeholder: 'تلقائي (EMP-...)' },
@@ -168,10 +185,17 @@ export function EmployeesPage() {
     { name: 'email', label: 'البريد الإلكتروني', type: 'email', ltr: true, icon: <Mail className="size-3.5" />, section: 'بيانات الاتصال', placeholder: 'employee@company.com' },
     { name: 'hireDate', label: 'تاريخ التعيين', type: 'date', required: true, default: today(), section: 'بيانات التوظيف والهيكل (القسم والفرع والمسمى)', sectionIcon: <Building2 className="size-4" /> },
     { name: 'employmentType', label: 'نوع التعاقد', type: 'select', options: opts(EMPLOYMENT_TYPE), default: 'FULL_TIME', required: true, section: 'بيانات التوظيف والهيكل (القسم والفرع والمسمى)' },
+    { name: 'contractEndDate', label: 'تاريخ انتهاء العقد', type: 'date', section: 'بيانات التوظيف والهيكل (القسم والفرع والمسمى)' },
+    { name: 'probationEndDate', label: 'نهاية فترة التجربة', type: 'date', section: 'بيانات التوظيف والهيكل (القسم والفرع والمسمى)' },
+    { name: 'iqamaExpiryDate', label: 'انتهاء الهوية / الإقامة', type: 'date', section: 'بيانات التوظيف والهيكل (القسم والفرع والمسمى)' },
     ...placementFields.map((f) => ({ ...f, section: 'بيانات التوظيف والهيكل (القسم والفرع والمسمى)' })),
     ...salaryFields.map((f) => ({ ...f, section: 'الراتب والبدلات والتأمينات', sectionIcon: <Wallet className="size-4" /> })),
     { name: 'costProfileId', label: 'ملف التكلفة', type: 'ref', ref: REF.profile, section: 'الراتب والبدلات والتأمينات' },
-    { name: 'defaultBillingRate', label: 'سعر بيع الخدمة للعميل (الافتراضي)', type: 'decimal', default: '1500', min: 0, hint: 'السعر الافتراضي للفوترة على العميل', section: 'بيانات العقد والتسعير والربط بالمشروع', sectionIcon: <Briefcase className="size-4" /> },
+    { name: 'bankName', label: 'البنك', type: 'text', section: 'البيانات البنكية للفوترة والصرف', sectionIcon: <Landmark className="size-4" />, sectionCollapsible: true },
+    { name: 'bankAccountNo', label: 'رقم الحساب البنكي', type: 'text', ltr: true, section: 'البيانات البنكية للفوترة والصرف' },
+    { name: 'iban', label: 'IBAN', type: 'text', ltr: true, section: 'البيانات البنكية للفوترة والصرف' },
+    { name: 'isBillableResource', label: 'مورد قابل للفوترة للعميل', type: 'bool', default: true, section: 'بيانات العقد والتسعير والربط بالمشروع', sectionIcon: <Briefcase className="size-4" /> },
+    { name: 'defaultBillingRate', label: 'سعر بيع الخدمة للعميل (الافتراضي)', type: 'decimal', default: '1500', min: 0, hint: 'السعر الافتراضي للفوترة على العميل', section: 'بيانات العقد والتسعير والربط بالمشروع' },
     { name: 'defaultBillingBasis', label: 'أساس تسعير الخدمة', type: 'select', options: [{ value: 'DAILY', label: 'يومي (باليوم)' }, { value: 'MONTHLY', label: 'شهري (بالشهر)' }, { value: 'HOURLY', label: 'بالساعة' }], default: 'DAILY', section: 'بيانات العقد والتسعير والربط بالمشروع' },
     { name: 'requiredMarginPct', label: 'هامش الربح المطلوب %', type: 'decimal', default: '25', min: 0, max: 100, section: 'بيانات العقد والتسعير والربط بالمشروع' },
     { name: 'initialProjectId', label: 'ربط أولي بمشروع (اختياري)', type: 'ref', ref: REF.project, hint: 'إسناد الموظف لمشروع عمل فور التعيين', section: 'بيانات العقد والتسعير والربط بالمشروع' },
@@ -185,6 +209,7 @@ export function EmployeesPage() {
       for (const f of employeeFields) {
         if (v[f.name] !== undefined && v[f.name] !== null) body[f.name] = v[f.name];
       }
+      body.isBillableResource = v.isBillableResource !== false;
       body.hireDate = v.hireDate || today();
       body.placement = Object.fromEntries(placementFields.map((f) => [f.name, v[f.name] ?? null]));
       if (v.basicSalary) {
@@ -369,6 +394,31 @@ export function EmployeesPage() {
         <Stat label="الكوادر المفوترة للمشاريع" value={billableCount} tone="cyan" icon={Briefcase} progress={billablePct} hint={`${billablePct}% مورد قابل للفوترة`} />
         <Stat label="مرتبط بملف تكلفة" value={withProfileCount} tone="amber" icon={Wallet} hint="جاهز لحساب التكلفة والربحية" />
       </div>
+
+      {/* HR Operational Alerts Banner */}
+      {(hrAlertsQ.data?.items?.length ?? 0) > 0 && (
+        <div className="card p-3.5 border-amber-300/80 dark:border-amber-700/60 bg-amber-50/70 dark:bg-amber-950/25 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+          <div className="flex items-center gap-2 font-extrabold text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="size-4 text-amber-600 shrink-0" />
+            <span>تنبيهات الموارد البشرية والالتزامات ({hrAlertsQ.data.totalAlerts})</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 flex-1">
+            {hrAlertsQ.data.items.slice(0, 4).map((al: any) => (
+              <Link
+                key={al.id}
+                to={al.link}
+                className="inline-flex items-center rounded-lg border border-amber-300/80 bg-white/90 dark:bg-slate-900 dark:border-amber-700/60 px-2.5 py-1 text-[11px] font-bold text-slate-800 dark:text-slate-200 hover:bg-amber-100/60"
+                title={al.detail}
+              >
+                {al.title}
+              </Link>
+            ))}
+          </div>
+          <Link to="/hr/leaves" className="font-bold text-brand-700 dark:text-brand-300 hover:underline shrink-0">
+            إدارة الإجازات والتنبيهات ←
+          </Link>
+        </div>
+      )}
 
       {/* HR Visual Analytics Charts */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -557,24 +607,7 @@ export function EmployeesPage() {
                           <ActionButton
                             variant="delete"
                             title="حذف الموظف"
-                            onClick={() => {
-                              if (confirm(`هل أنت متأكد من حذف سجل الموظف ${empName}؟ سيتم حذف بياناته وسجلاته بالكامل.`)) {
-                                api.del(`/employees/${e.id}`)
-                                  .then(() => {
-                                    toast.success('تم حذف الموظف بنجاح');
-                                    qc.invalidateQueries({ queryKey: ['/employees'] });
-                                    qc.invalidateQueries({ queryKey: ['employees'] });
-                                    qc.invalidateQueries({ queryKey: ['/assignments/employee-days-report'] });
-                                    qc.invalidateQueries({ queryKey: ['/invoices'] });
-                                    qc.invalidateQueries({ queryKey: ['/payroll-runs'] });
-                                    qc.invalidateQueries({ queryKey: ['journals'] });
-                                    qc.invalidateQueries({ queryKey: ['is'] });
-                                    qc.invalidateQueries({ queryKey: ['tb'] });
-                                    qc.invalidateQueries({ queryKey: ['bs'] });
-                                  })
-                                  .catch((err) => toast.error(err));
-                              }
-                            }}
+                            onClick={() => setDelEmpTarget(e)}
                           />
                         </ActionGroup>
                       </td>
@@ -622,11 +655,37 @@ export function EmployeesPage() {
       >
         <div className="space-y-5">
           <div className="rounded-xl border border-brand-200/80 dark:border-brand-800/60 bg-brand-50/70 dark:bg-brand-950/35 p-3.5 text-xs text-brand-900 dark:text-brand-200 leading-relaxed">
-            <strong>دورة العمل المترابطة (Business Process):</strong> يتم إنشاء بيانات الموظف، تسكينه الوظيفي، راتبه وبدلاته، ملف تكلفته، وربطه الأولي بالمشروع في عملية تشغيلية موحدة لضمان احتساب التكلفة والإيراد بدقة.
+            <strong>دورة العمل المترابطة:</strong> يتم إنشاء بيانات الموظف، تسكينه الوظيفي، راتبه وبدلاته، ملف تكلفته، وربطه الأولي بالمشروع في عملية تشغيلية موحدة لضمان احتساب التكلفة والإيراد بدقة.
           </div>
           <EntityForm fields={hireFields} value={form} onChange={setForm} errors={errors} />
         </div>
       </Drawer>
+
+      <ConfirmDialog
+        open={!!delEmpTarget}
+        title="حذف ملف موظف"
+        message={
+          delEmpTarget
+            ? `هل أنت متأكد من حذف سجل الموظف ${delEmpTarget.fullNameAr || delEmpTarget.code}؟ سيتم حذف بياناته وتخصيصاته غير المرحّلة.`
+            : ''
+        }
+        busy={delEmpBusy}
+        onClose={() => setDelEmpTarget(null)}
+        onConfirm={async () => {
+          if (!delEmpTarget) return;
+          setDelEmpBusy(true);
+          try {
+            await api.del(`/employees/${delEmpTarget.id}`);
+            toast.success('تم حذف الموظف بنجاح');
+            setDelEmpTarget(null);
+            qc.invalidateQueries();
+          } catch (err) {
+            toast.error(err);
+          } finally {
+            setDelEmpBusy(false);
+          }
+        }}
+      />
 
       {/* Direct Assignment Modal from Table */}
       {assignModalEmp && (
@@ -685,7 +744,7 @@ export function EmployeesPage() {
 }
 
 // ------------------------------------------------------------------ employee detail
-type Tab = 'info' | 'placement' | 'salary' | 'assignments' | 'service-prices' | 'profitability' | 'cost' | 'custody' | 'docs' | 'preview' | 'status';
+type Tab = 'info' | 'placement' | 'salary' | 'assignments' | 'service-prices' | 'profitability' | 'cost' | 'custody' | 'payslips' | 'hr_records' | 'docs' | 'preview' | 'status';
 const TABS: Array<[Tab, string]> = [
   ['info', 'البيانات الأساسية'],
   ['placement', 'التنسيب الوظيفي'],
@@ -695,6 +754,8 @@ const TABS: Array<[Tab, string]> = [
   ['profitability', 'تحليل الربحية والأداء'],
   ['cost', 'ملف التكلفة والاستثناءات'],
   ['custody', 'العهد والأصول'],
+  ['payslips', 'قسائم الرواتب والسلف'],
+  ['hr_records', 'الإجازات والعقود والتقييم'],
   ['docs', 'المستندات والعقود'],
   ['preview', 'محاكاة التكلفة الشاملة'],
   ['status', 'الحالة وتاريخ الخروج'],
@@ -731,6 +792,10 @@ export function EmployeeDetailPage() {
   const [modal, setModal] = useState<string | null>(null);
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [assignModalOpen, setAssignModalOpen] = useState(false);
+  const [delEmpOpen, setDelEmpOpen] = useState(false);
+  const [delVerTarget, setDelVerTarget] = useState<{ kind: string; vid: string } | null>(null);
+  const [endOvrTarget, setEndOvrTarget] = useState<string | null>(null);
+  const [delOvrTarget, setDelOvrTarget] = useState<string | null>(null);
 
   const key = ['employee', id];
   const emp = useQuery({ queryKey: key, queryFn: () => api.get<any>(`/employees/${id}`) });
@@ -752,31 +817,11 @@ export function EmployeeDetailPage() {
   });
 
   const removeVersion = (kind: string, vid: string) => {
-    if (confirm('حذف آخر إصدار؟ (تصحيح إدخال خاطئ)')) {
-      act.mutate(() => api.del(`/employees/${id}/${kind}/${vid}`));
-    }
+    setDelVerTarget({ kind, vid });
   };
 
   const handleDeleteEmployee = () => {
-    const e = emp.data;
-    const empName = e?.fullNameAr || e?.full_name_ar || e?.code || 'هذا الموظف';
-    if (confirm(`هل أنت متأكد من حذف سجل الموظف ${empName}؟ سيتم حذف بياناته وإلغاء ارتباطاته بالمشاريع بشكل نهائي.`)) {
-      api.del(`/employees/${id}`)
-        .then(() => {
-          toast.success('تم حذف الموظف بنجاح');
-          qc.invalidateQueries({ queryKey: ['/employees'] });
-          qc.invalidateQueries({ queryKey: ['employees'] });
-          qc.invalidateQueries({ queryKey: ['/assignments/employee-days-report'] });
-          qc.invalidateQueries({ queryKey: ['/invoices'] });
-          qc.invalidateQueries({ queryKey: ['/payroll-runs'] });
-          qc.invalidateQueries({ queryKey: ['journals'] });
-          qc.invalidateQueries({ queryKey: ['is'] });
-          qc.invalidateQueries({ queryKey: ['tb'] });
-          qc.invalidateQueries({ queryKey: ['bs'] });
-          nav('/hr/employees');
-        })
-        .catch((err) => toast.error(err));
-    }
+    setDelEmpOpen(true);
   };
 
   if (emp.isLoading) return <Loading />;
@@ -1031,9 +1076,12 @@ export function EmployeeDetailPage() {
           <Section
             title="سجل الراتب والبدلات"
             action={
-              <button className="btn-primary h-8" onClick={() => setModal('salary')}>
-                <Plus className="size-4" /> تعديل الراتب
-              </button>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] text-slate-500 hidden md:inline">التعديل يُنشئ إصدارًا جديدًا ويُغلق الإصدار السابق تلقائيًا</span>
+                <button className="btn-primary h-8" onClick={() => setModal('salary')}>
+                  <Plus className="size-4" /> تعديل الراتب
+                </button>
+              </div>
             }
           >
             <table className="table">
@@ -1195,17 +1243,14 @@ export function EmployeeDetailPage() {
                           <button
                             className="btn-ghost h-7 px-2"
                             title="إنهاء"
-                            onClick={() => {
-                              const d = prompt('تاريخ آخر يوم للاستثناء (YYYY-MM-DD)', today());
-                              if (d) act.mutate(() => api.post(`/employees/${id}/overrides/${o.id}/end`, { effectiveTo: d }));
-                            }}
+                            onClick={() => setEndOvrTarget(o.id)}
                           >
                             <Square className="size-3.5" />
                           </button>
                         )}
                         <button
                           className="btn-ghost h-7 px-2 text-rose-600"
-                          onClick={() => confirm('حذف الاستثناء؟') && act.mutate(() => api.del(`/employees/${id}/overrides/${o.id}`))}
+                          onClick={() => setDelOvrTarget(o.id)}
                         >
                           <Trash2 className="size-3.5" />
                         </button>
@@ -1243,12 +1288,12 @@ export function EmployeeDetailPage() {
                 <tr key={c.id}>
                   <td className="num text-start">
                     <Link className="text-brand-600 hover:underline" to={`/assets/list/${c.assetId}`}>
-                      {c.assetNo}
+                      {c.assetNo || c.assetCode || 'AST'}
                     </Link>
                   </td>
-                  <td>{c.assetName}</td>
-                  <td><Effective from={c.effectiveFrom} to={c.effectiveTo} /></td>
-                  <td className="text-xs">{c.notes}</td>
+                  <td>{c.assetName || c.assetNameAr || 'أصل تشغيلي'}</td>
+                  <td><Effective from={c.effectiveFrom || c.assignedDate || today()} to={c.effectiveTo ?? c.returnedDate ?? null} /></td>
+                  <td className="text-xs">{c.notes || (c.monthlyDepreciationBase ? `إهلاك شهري: ${money(c.monthlyDepreciationBase)} SAR` : '—')}</td>
                 </tr>
               ))}
             </tbody>
@@ -1256,6 +1301,8 @@ export function EmployeeDetailPage() {
         </Section>
       )}
 
+      {tab === 'payslips' && <EmployeePayslipsTab employee={e} />}
+      {tab === 'hr_records' && <EmployeeHrRecordsTab employee={e} onRefresh={() => refresh()} />}
       {tab === 'docs' && <DocumentsTab employeeId={id!} docs={documents} onChange={() => refresh()} />}
       {tab === 'preview' && <CostPreview employeeId={id!} />}
 
@@ -1411,6 +1458,65 @@ export function EmployeeDetailPage() {
           }}
         />
       )}
+
+      <FormModal
+        open={!!endOvrTarget}
+        title="إنهاء استثناء مكون التكلفة"
+        onClose={() => setEndOvrTarget(null)}
+        initial={{ effectiveTo: today() }}
+        fields={[{ name: 'effectiveTo', label: 'تاريخ آخر يوم للاستثناء *', type: 'date', required: true }]}
+        onSubmit={async (b) => {
+          if (!endOvrTarget) return;
+          const res = await api.post(`/employees/${id}/overrides/${endOvrTarget}/end`, b);
+          setEndOvrTarget(null);
+          refresh(res);
+          toast.success('تم إنهاء الاستثناء بنجاح');
+        }}
+      />
+      <ConfirmDialog
+        open={!!delOvrTarget}
+        title="حذف استثناء تكلفة"
+        message="هل أنت متأكد من حذف هذا الاستثناء للموظف؟"
+        busy={act.isPending}
+        onClose={() => setDelOvrTarget(null)}
+        onConfirm={() => {
+          if (!delOvrTarget) return;
+          const targetId = delOvrTarget;
+          setDelOvrTarget(null);
+          act.mutate(() => api.del(`/employees/${id}/overrides/${targetId}`));
+        }}
+      />
+      <ConfirmDialog
+        open={!!delVerTarget}
+        title="حذف آخر إصدار"
+        message="هل أنت متأكد من حذف آخر إصدار؟ (لتصحيح إدخال خاطئ فقط)"
+        busy={act.isPending}
+        onClose={() => setDelVerTarget(null)}
+        onConfirm={() => {
+          if (!delVerTarget) return;
+          const v = delVerTarget;
+          setDelVerTarget(null);
+          act.mutate(() => api.del(`/employees/${id}/${v.kind}/${v.vid}`));
+        }}
+      />
+      <ConfirmDialog
+        open={delEmpOpen}
+        title="حذف ملف الموظف نهائياً"
+        message={`هل أنت متأكد من حذف سجل الموظف ${empTitle}؟ سيتم حذف بياناته وإلغاء ارتباطاته بالمشاريع بشكل نهائي.`}
+        busy={act.isPending}
+        onClose={() => setDelEmpOpen(false)}
+        onConfirm={async () => {
+          try {
+            await api.del(`/employees/${id}`);
+            toast.success('تم حذف الموظف بنجاح');
+            qc.invalidateQueries();
+            setDelEmpOpen(false);
+            nav('/hr/employees');
+          } catch (err) {
+            toast.error(err);
+          }
+        }}
+      />
     </div>
   );
 }
@@ -1427,6 +1533,8 @@ function EmployeeAssignmentsTab({
 }) {
   const toast = useToast();
   const empId = employee.id;
+  const [delAsgTarget, setDelAsgTarget] = useState<string | null>(null);
+  const [delAsgBusy, setDelAsgBusy] = useState(false);
 
   const asgQuery = useQuery({
     queryKey: ['assignments', 'employee', empId],
@@ -1482,16 +1590,8 @@ function EmployeeAssignmentsTab({
     : basicSalary;
   const unutilizedCost = Math.round((unutilizedPct / 100) * directLoadedCost * 100) / 100;
 
-  const handleDeleteAssignment = async (asgId: string) => {
-    if (confirm('هل أنت متأكد من إلغاء إسناد الموظف لهذا المشروع؟')) {
-      try {
-        await api.del(`/assignments/${asgId}`);
-        toast.success('تم حذف الإسناد بنجاح');
-        onRefresh();
-      } catch (err: any) {
-        toast.error(err);
-      }
-    }
+  const handleDeleteAssignment = (asgId: string) => {
+    setDelAsgTarget(asgId);
   };
 
   return (
@@ -1664,6 +1764,27 @@ function EmployeeAssignmentsTab({
           </div>
         )}
       </Section>
+      <ConfirmDialog
+        open={!!delAsgTarget}
+        title="حذف إسناد المشروع"
+        message="هل أنت متأكد من إلغاء إسناد الموظف لهذا المشروع؟"
+        busy={delAsgBusy}
+        onClose={() => setDelAsgTarget(null)}
+        onConfirm={async () => {
+          if (!delAsgTarget) return;
+          setDelAsgBusy(true);
+          try {
+            await api.del(`/assignments/${delAsgTarget}`);
+            toast.success('تم حذف الإسناد بنجاح');
+            setDelAsgTarget(null);
+            onRefresh();
+          } catch (err: any) {
+            toast.error(err);
+          } finally {
+            setDelAsgBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }
@@ -1755,7 +1876,7 @@ function EmployeeProfitabilityTab({ employee }: { employee: any }) {
   return (
     <div className="space-y-4">
       {/* Financial Summary */}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
         <Stat label="إجمالي الإيرادات" value={`${money(totalRevenue)} SAR`} hint="عقود بيع الخدمة" tone="green" />
         <Stat label="التكلفة المباشرة" value={`${money(directCost)} SAR`} hint="الراتب + الملف + الإهلاك + المتغيرات" tone="blue" />
         <Stat label="تكلفة البنش (غير المستغلة)" value={`${money(unutilizedCost)} SAR`} hint={isOverAllocated ? `فائض تخصيص +${overAllocatedPct.toFixed(1)}%` : `${unutilizedPct.toFixed(1)}% طاقة مهدورة`} tone={unutilizedCost > 0 ? 'amber' : 'green'} />
@@ -1771,7 +1892,7 @@ function EmployeeProfitabilityTab({ employee }: { employee: any }) {
       )}
 
       {/* Profitability Breakdown Table */}
-      <Section title="توزيع التكاليف والإيرادات والربحية حسب المشاريع (Business Process)">
+      <Section title="توزيع التكاليف والإيرادات والربحية حسب المشاريع">
         <div className="overflow-x-auto">
           <table className="table">
             <thead>
@@ -1865,6 +1986,7 @@ function EmployeeServicePricesTab({ employee, onRefresh }: { employee: any; onRe
   const base = useBaseCurrency();
   const [modalOpen, setModalOpen] = useState(false);
   const [modalMode, setModalMode] = useState<'DEFAULT' | 'OVERRIDE'>('DEFAULT');
+  const [endSpId, setEndSpId] = useState<string | null>(null);
 
   const spQ = useQuery({
     queryKey: ['/service-prices', employee.id],
@@ -1917,22 +2039,13 @@ function EmployeeServicePricesTab({ employee, onRefresh }: { employee: any; onRe
     { name: 'reason', label: 'المبرر / المرجع التعاقدي *', type: 'text', required: true, default: modalMode === 'OVERRIDE' ? 'سعر تعاقدي خاص بالمشروع' : 'تحديث السعر الافتراضي للموظف' },
   ];
 
-  const handleEndPrice = async (spId: string) => {
-    const endD = prompt('تاريخ إنهاء هذا السعر (YYYY-MM-DD):', today());
-    if (!endD) return;
-    try {
-      await api.post(`/service-prices/${spId}/end`, { effectiveTo: endD });
-      toast.success('تم إنهاء سريان السعر بنجاح مع الحفاظ على تاريخه');
-      qc.invalidateQueries({ queryKey: ['/service-prices'] });
-      onRefresh();
-    } catch (e) {
-      toast.error(e);
-    }
+  const handleEndPrice = (spId: string) => {
+    setEndSpId(spId);
   };
 
   return (
     <div className="space-y-4">
-      {/* KPI Adequacy Strip (Business Process Sec 6 & Sec 32 Question #8) */}
+      {/* KPI Adequacy Strip */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Stat
           label="التكلفة اليومية المحملة للموظف"
@@ -1953,7 +2066,7 @@ function EmployeeServicePricesTab({ employee, onRefresh }: { employee: any; onRe
           tone={isAdequate ? 'green' : isProfitable ? 'amber' : 'red'}
         />
         <Stat
-          label="ملاءمة التسعير (Sec 32 #8)"
+          label="ملاءمة التسعير ومؤشر الربحية"
           value={effDailyEquivalent <= 0 ? 'غير مسعّر' : isAdequate ? `مربح (${impliedMarginPct.toFixed(1)}%)` : isProfitable ? `دون الهامش (${impliedMarginPct.toFixed(1)}%)` : `خسارة (${impliedMarginPct.toFixed(1)}%)`}
           hint={isAdequate ? 'السعر يغطي التكلفة ويحقق الهامش المطلوب' : 'راجع السعر التعاقدي مع العميل'}
           tone={isAdequate ? 'green' : isProfitable ? 'amber' : 'red'}
@@ -2084,7 +2197,7 @@ function EmployeeServicePricesTab({ employee, onRefresh }: { employee: any; onRe
         open={modalOpen}
         wide
         title={modalMode === 'OVERRIDE' ? `إضافة سعر خاص بمشروع — ${employee.fullNameAr}` : `إصدار سعر خدمة افتراضي جديد — ${employee.fullNameAr}`}
-        note="إصدار سعر جديد بتاريخ سريان يُنهي السعر المفتوح السابق تلقائياً دون التأثير على نتائج الشهور التاريخية السابقة (Sec 26)."
+        note="إصدار سعر جديد بتاريخ سريان يُنهي السعر المفتوح السابق تلقائياً دون التأثير على نتائج الشهور التاريخية السابقة."
         fields={priceFields}
         onClose={() => setModalOpen(false)}
         onSubmit={async (b) => {
@@ -2097,6 +2210,21 @@ function EmployeeServicePricesTab({ employee, onRefresh }: { employee: any; onRe
           qc.invalidateQueries({ queryKey: ['/service-prices'] });
           qc.invalidateQueries({ queryKey: ['/profitability/projects'] });
           qc.invalidateQueries({ queryKey: ['/profitability/employees'] });
+          onRefresh();
+        }}
+      />
+      <FormModal
+        open={!!endSpId}
+        title="إنهاء سريان سعر الخدمة"
+        onClose={() => setEndSpId(null)}
+        initial={{ effectiveTo: today() }}
+        fields={[{ name: 'effectiveTo', label: 'تاريخ آخر يوم لسريان السعر *', type: 'date', required: true }]}
+        onSubmit={async (b) => {
+          if (!endSpId) return;
+          await api.post(`/service-prices/${endSpId}/end`, b);
+          toast.success('تم إنهاء سريان السعر بنجاح وتحديث محركات الربحية');
+          qc.invalidateQueries();
+          setEndSpId(null);
           onRefresh();
         }}
       />
@@ -2603,6 +2731,8 @@ function DocumentsTab({
   const [meta, setMeta] = useState<Record<string, any>>({ docType: 'CONTRACT', title: '' });
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
+  const [delDocTarget, setDelDocTarget] = useState<any | null>(null);
+  const [delDocBusy, setDelDocBusy] = useState(false);
 
   const upload = async () => {
     setBusy(true);
@@ -2635,14 +2765,8 @@ function DocumentsTab({
     }
   };
 
-  const remove = async (d: any) => {
-    if (!confirm('حذف المستند؟')) return;
-    try {
-      await api.del(`/employees/${employeeId}/documents/${d.id}`);
-      onChange();
-    } catch (e: any) {
-      toast.error(e);
-    }
+  const remove = (d: any) => {
+    setDelDocTarget(d);
   };
 
   const expiring = (d: any) =>
@@ -2787,7 +2911,354 @@ function DocumentsTab({
           </Field>
         </div>
       </Modal>
+      <ConfirmDialog
+        open={!!delDocTarget}
+        title="حذف مستند موظف"
+        message={delDocTarget ? `هل أنت متأكد من حذف المستند "${delDocTarget.title}"؟` : ''}
+        busy={delDocBusy}
+        onClose={() => setDelDocTarget(null)}
+        onConfirm={async () => {
+          if (!delDocTarget) return;
+          setDelDocBusy(true);
+          try {
+            await api.del(`/employees/${employeeId}/documents/${delDocTarget.id}`);
+            toast.success('تم حذف المستند بنجاح');
+            setDelDocTarget(null);
+            onChange();
+          } catch (e: any) {
+            toast.error(e);
+          } finally {
+            setDelDocBusy(false);
+          }
+        }}
+      />
     </Section>
+  );
+}
+
+// ------------------------------------------------------------------ Employee Payslips & Loans Tab
+function EmployeePayslipsTab({ employee }: { employee: any }) {
+  const payslips: any[] = Array.isArray(employee?.payslips) ? employee.payslips : [];
+  const loans: any[] = Array.isArray(employee?.loans) ? employee.loans : [];
+
+  const exportEmployeePayslip = (ps: any) => {
+    void ExportEngine.exportDetailPdf({
+      title: `قسيمة راتب شهرية — ${employee.fullNameAr}`,
+      subtitle: `مسيّر #${ps.runNo} • فترة ${ps.periodName}`,
+      filename: `payslip-${employee.code}-${ps.runNo}`,
+      docNo: `${ps.runNo}-${employee.code}`,
+      docDate: today(),
+      periodLabel: ps.periodName,
+      statusLabel: ps.runStatus === 'POSTED' ? 'معتمد ومرحل' : ps.runStatus,
+      statusTone: ps.runStatus === 'POSTED' ? 'green' : 'amber',
+      kpis: [
+        { label: 'إجمالي الاستحقاق', value: `${money(ps.grossBase)} SAR`, tone: 'indigo' },
+        { label: 'الاستقطاعات والسلف', value: `${money(Number(ps.deductionsBase || 0) + Number(ps.loanDeductionsBase || 0))} SAR`, tone: 'amber' },
+        { label: 'صافي الراتب المستحق', value: `${money(ps.netPayableBase)} SAR`, tone: 'emerald' },
+      ],
+      metaFields: [
+        { label: 'الاسم الكامل', value: employee.fullNameAr },
+        { label: 'الرقم الوظيفي', value: employee.code },
+        { label: 'القسم / الوظيفة', value: `${employee.departmentName || '—'} / ${employee.positionTitle || '—'}` },
+        { label: 'عملة ومبلغ الصرف البنكي', value: `${ps.payoutCurrency || 'SAR'} ${money(ps.payoutAmount || ps.netPayableBase)}` },
+        { label: 'IBAN / الحساب البنكي', value: ps.iban || employee.iban || employee.bankAccountNo || '—' },
+      ],
+      sections: [
+        {
+          title: 'تفاصيل الاستحقاقات والاستقطاعات',
+          columns: [
+            { key: 'label', header: 'البند', width: 42 },
+            { key: 'kind', header: 'النوع', width: 20 },
+            { key: 'amount', header: 'المبلغ (SAR)', width: 24, type: 'currency' },
+          ],
+          data: [
+            { label: 'الراتب الأساسي', kind: 'استحقاق', amount: Number(ps.salaryBase || 0) },
+            { label: 'المكافآت والحوافز', kind: 'استحقاق', amount: Number(ps.bonusesBase || 0) },
+            { label: 'ساعات العمل الإضافي', kind: 'استحقاق', amount: Number(ps.overtimeBase || 0) },
+            { label: 'البدلات والمخصصات', kind: 'استحقاق', amount: Number(ps.allowancesBase || 0) },
+            { label: 'خصومات الغياب والجزاءات', kind: 'استقطاع', amount: Number(ps.deductionsBase || 0) },
+            { label: 'استقطاع قسط السلفة', kind: 'استقطاع', amount: Number(ps.loanDeductionsBase || 0) },
+            { label: 'صافي المستحق للصرف', kind: 'الصافي', amount: Number(ps.netPayableBase || 0) },
+          ],
+        },
+      ],
+      totalAmountForTafqeet: Number(ps.netPayableBase || 0),
+      signatureLabels: ['الموارد البشرية', 'الإدارة المالية', 'الموظف'],
+    });
+  };
+
+  return (
+    <div className="space-y-4">
+      <Section
+        title="سجل قسائم الرواتب الشهرية (Payslips)"
+        action={
+          <Link to="/pay/runs" className="btn-secondary h-8 text-xs">
+            مركز مسيّرات الرواتب
+          </Link>
+        }
+      >
+        {payslips.length === 0 ? (
+          <EmptyState text="لم تصدر قسائم رواتب لهذا الموظف بعد." />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>رقم المسيّر</th>
+                  <th>الفترة المالية</th>
+                  <th className="num">الأساسي</th>
+                  <th className="num">الإضافي والمكافآت</th>
+                  <th className="num">خصومات</th>
+                  <th className="num">قسط سلفة</th>
+                  <th className="num">الصافي</th>
+                  <th>عملة الصرف</th>
+                  <th>الحالة</th>
+                  <th className="w-28 text-end">قسيمة PDF</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payslips.map((ps: any) => (
+                  <tr key={ps.runId || ps.id}>
+                    <td className="font-mono font-bold text-xs">{ps.runNo}</td>
+                    <td>{ps.periodName}</td>
+                    <td className="num">{money(ps.salaryBase)}</td>
+                    <td className="num text-emerald-700">{money(Number(ps.bonusesBase || 0) + Number(ps.overtimeBase || 0) + Number(ps.allowancesBase || 0))}</td>
+                    <td className="num text-rose-600">{money(ps.deductionsBase)}</td>
+                    <td className="num text-amber-700">{money(ps.loanDeductionsBase)}</td>
+                    <td className="num font-bold text-brand-700 dark:text-brand-300">{money(ps.netPayableBase)}</td>
+                    <td className="font-mono text-xs">{ps.payoutCurrency || 'SAR'} ({money(ps.payoutAmount || ps.netPayableBase)})</td>
+                    <td>
+                      <Badge color={ps.runStatus === 'POSTED' ? 'green' : 'amber'}>
+                        {ps.paymentStatus === 'PAID' ? 'تم التحويل' : ps.runStatus === 'POSTED' ? 'مرحّل' : ps.runStatus}
+                      </Badge>
+                    </td>
+                    <td className="text-end">
+                      <button
+                        type="button"
+                        className="btn-ghost h-7 px-2 text-xs text-rose-600 inline-flex items-center gap-1"
+                        onClick={() => exportEmployeePayslip(ps)}
+                      >
+                        <FileText className="size-3.5" /> طباعة PDF
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="سجل السلف والقروض الشخصية للموظف"
+        action={<Link to="/pay/loans" className="btn-secondary h-8 text-xs">إدارة القروض والسلف</Link>}
+      >
+        {loans.length === 0 ? (
+          <EmptyState text="لا توجد سلف أو قروض مسجلة على هذا الموظف." />
+        ) : (
+          <table className="table">
+            <thead>
+              <tr>
+                <th>رقم السلفة</th>
+                <th className="num">أصل المبلغ</th>
+                <th className="num">عدد الأقساط</th>
+                <th className="num">المسدّد</th>
+                <th>الحالة</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loans.map((l: any) => {
+                const paidCount = (l.installments_list || []).filter((x: any) => x.status === 'DEDUCTED').length;
+                return (
+                  <tr key={l.id}>
+                    <td className="font-mono font-bold">{l.loanNo}</td>
+                    <td className="num font-bold">{money(l.principalBase || l.principalAmount)} SAR</td>
+                    <td className="num">{paidCount} / {l.installments || (l.installments_list?.length ?? 1)}</td>
+                    <td className="num text-emerald-700">{money(paidCount * Number(l.installmentAmount || 0))} SAR</td>
+                    <td>
+                      <Badge color={l.status === 'COMPLETED' ? 'green' : l.status === 'CANCELLED' ? 'red' : 'blue'}>
+                        {l.status === 'COMPLETED' ? 'مكتمل السداد' : l.status === 'CANCELLED' ? 'ملغى' : 'نشط'}
+                      </Badge>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </Section>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ Employee Leaves, Contracts Compliance & Appraisals Tab
+function EmployeeHrRecordsTab({ employee, onRefresh }: { employee: any; onRefresh: () => void }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [addLeaveOpen, setAddLeaveOpen] = useState(false);
+  const [addApprOpen, setAddApprOpen] = useState(false);
+  const [delApprId, setDelApprId] = useState<string | null>(null);
+
+  const leaves: any[] = Array.isArray(employee?.leaves) ? employee.leaves : [];
+  const bal = employee?.leaveBalances || { annualQuota: 21, usedAnnual: 0, remainingAnnual: 21, usedSick: 0, usedUnpaid: 0, pendingCount: 0 };
+  const appraisals: any[] = Array.isArray(employee?.appraisals) ? employee.appraisals : [];
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <Stat label="الرصيد السنوي المتاح" value={`${bal.remainingAnnual} / ${bal.annualQuota} يوم`} hint={`مستخدم: ${bal.usedAnnual} يوم`} tone="green" icon={Calendar} />
+        <Stat label="الإجازات المرضية" value={`${bal.usedSick} يوم`} hint="إجمالي أيام الإجازات المرضية" tone="blue" />
+        <Stat label="بدون راتب (تُخصم آلياً)" value={`${bal.usedUnpaid} يوم`} hint="مرتبطة تلقائياً بخصومات الرواتب" tone={bal.usedUnpaid > 0 ? 'amber' : undefined} />
+        <Stat label="تواريخ العقد والالتزامات" value={employee.contractEndDate ? date(employee.contractEndDate) : 'عقد غير محدد'} hint={`الإقامة: ${employee.iqamaExpiryDate ? date(employee.iqamaExpiryDate) : '—'} | التجربة: ${employee.probationEndDate ? date(employee.probationEndDate) : '—'}`} tone="indigo" />
+      </div>
+
+      <Section
+        title="سجل إجازات وغيابات الموظف"
+        action={
+          <div className="flex items-center gap-2">
+            <Link to="/hr/leaves" className="btn-secondary h-8 text-xs">لوحة الإجازات الشاملة</Link>
+            <button className="btn-primary h-8 text-xs" onClick={() => setAddLeaveOpen(true)}>
+              <Plus className="size-3.5" /> تسجيل إجازة للموظف
+            </button>
+          </div>
+        }
+      >
+        {leaves.length === 0 ? (
+          <EmptyState text="لا توجد إجازات أو غيابات مسجلة لهذا الموظف." />
+        ) : (
+          <table className="table">
+            <thead>
+              <tr>
+                <th>نوع الإجازة</th>
+                <th>من</th>
+                <th>إلى</th>
+                <th className="num">الأيام</th>
+                <th>السبب</th>
+                <th>الحالة</th>
+              </tr>
+            </thead>
+            <tbody>
+              {leaves.map((l: any) => (
+                <tr key={l.id}>
+                  <td className="font-medium">{LEAVE_TYPE[l.leaveType] ?? l.leaveType}</td>
+                  <td className="font-mono text-xs">{date(l.startDate)}</td>
+                  <td className="font-mono text-xs">{date(l.endDate)}</td>
+                  <td className="num font-bold">{l.daysCount} يوم</td>
+                  <td className="text-xs text-slate-600">{l.reason || '—'}</td>
+                  <td>
+                    <Badge color={LEAVE_STATUS[l.status]?.color}>{LEAVE_STATUS[l.status]?.label ?? l.status}</Badge>
+                    {l.linkedDeductionAmount && (
+                      <span className="ms-1.5 text-[10px] font-bold text-rose-600">خصم {money(l.linkedDeductionAmount)} SAR</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Section>
+
+      <Section
+        title="تقييمات الأداء السنوية والدورية (Performance Appraisals)"
+        action={
+          <button className="btn-primary h-8 text-xs" onClick={() => setAddApprOpen(true)}>
+            <Award className="size-3.5" /> إضافة تقييم أداء
+          </button>
+        }
+      >
+        {appraisals.length === 0 ? (
+          <EmptyState text="لا توجد تقييمات أداء مسجلة بعد." />
+        ) : (
+          <table className="table">
+            <thead>
+              <tr>
+                <th>فترة التقييم</th>
+                <th>تاريخ المراجعة</th>
+                <th className="num">الدرجة (من 5)</th>
+                <th>التقدير</th>
+                <th>نقاط القوة والتطوير</th>
+                <th>المقيّم</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {appraisals.map((a: any) => (
+                <tr key={a.id}>
+                  <td className="font-bold">{a.periodName}</td>
+                  <td className="font-mono text-xs">{date(a.reviewDate)}</td>
+                  <td className="num font-bold text-indigo-700 dark:text-indigo-300">{Number(a.score).toFixed(1)} / 5</td>
+                  <td><Badge color={Number(a.score) >= 4 ? 'green' : Number(a.score) >= 3 ? 'blue' : 'amber'}>{a.ratingLabel}</Badge></td>
+                  <td className="text-xs text-slate-600 dark:text-slate-300">{a.strengths || a.goals || a.notes || '—'}</td>
+                  <td className="text-xs">{a.reviewerName}</td>
+                  <td className="text-end">
+                    <button className="btn-ghost h-7 px-2 text-rose-600" onClick={() => setDelApprId(a.id)}>
+                      <Trash2 className="size-3.5" />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Section>
+
+      <FormModal
+        open={addLeaveOpen}
+        title={`تسجيل إجازة للموظف — ${employee.fullNameAr}`}
+        onClose={() => setAddLeaveOpen(false)}
+        initial={{ startDate: today(), endDate: today(), leaveType: 'ANNUAL', autoApprove: false }}
+        fields={[
+          { name: 'leaveType', label: 'نوع الإجازة *', type: 'select', options: opts(LEAVE_TYPE), required: true },
+          { name: 'startDate', label: 'من تاريخ *', type: 'date', required: true },
+          { name: 'endDate', label: 'إلى تاريخ *', type: 'date', required: true },
+          { name: 'reason', label: 'السبب / الملاحظات *', type: 'textarea', required: true },
+          { name: 'autoApprove', label: 'اعتماد فوري (تُخصم تلقائياً من الرواتب إذا كانت بدون راتب)', type: 'bool', default: false },
+        ]}
+        onSubmit={async (b) => {
+          await api.post('/leaves', { ...b, employeeId: employee.id });
+          toast.success('تم تسجيل طلب الإجازة بنجاح');
+          qc.invalidateQueries({ queryKey: ['/leaves'] });
+          qc.invalidateQueries({ queryKey: ['/hr/alerts'] });
+          setAddLeaveOpen(false);
+          onRefresh();
+        }}
+      />
+
+      <FormModal
+        open={addApprOpen}
+        title={`إضافة تقييم أداء — ${employee.fullNameAr}`}
+        onClose={() => setAddApprOpen(false)}
+        initial={{ periodName: new Date().toISOString().slice(0, 7), reviewDate: today(), score: '4.5' }}
+        fields={[
+          { name: 'periodName', label: 'دورة / فترة التقييم *', type: 'text', required: true },
+          { name: 'reviewDate', label: 'تاريخ المراجعة *', type: 'date', required: true },
+          { name: 'score', label: 'التقييم الرقمي (1 إلى 5) *', type: 'decimal', min: 1, max: 5, required: true },
+          { name: 'reviewerName', label: 'المسؤول المقيّم', type: 'text', default: 'المدير التنفيذي' },
+          { name: 'strengths', label: 'نقاط القوة والإنجازات', type: 'textarea' },
+          { name: 'goals', label: 'أهداف التطوير القادمة', type: 'textarea' },
+        ]}
+        onSubmit={async (b) => {
+          await api.post(`/employees/${employee.id}/appraisals`, b);
+          toast.success('تم حفظ تقييم الأداء بنجاح');
+          setAddApprOpen(false);
+          onRefresh();
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!delApprId}
+        title="حذف تقييم أداء"
+        message="هل أنت متأكد من حذف هذا التقييم من ملف الموظف؟"
+        onClose={() => setDelApprId(null)}
+        onConfirm={async () => {
+          if (!delApprId) return;
+          await api.del(`/employees/${employee.id}/appraisals/${delApprId}`);
+          toast.success('تم حذف التقييم');
+          setDelApprId(null);
+          onRefresh();
+        }}
+      />
+    </div>
   );
 }
 

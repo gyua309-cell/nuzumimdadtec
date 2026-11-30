@@ -36,6 +36,16 @@ export const RoyalPrintPreviewModal: React.FC = () => {
   const toast = useToast();
 
   useEffect(() => {
+    const closeOnNav = () => setReq(null);
+    window.addEventListener('hashchange', closeOnNav);
+    window.addEventListener('popstate', closeOnNav);
+    return () => {
+      window.removeEventListener('hashchange', closeOnNav);
+      window.removeEventListener('popstate', closeOnNav);
+    };
+  }, []);
+
+  useEffect(() => {
     const unsub = subscribePrintPreview((nextReq) => {
       setReq(nextReq);
       setOrientation(nextReq.orientation || 'portrait');

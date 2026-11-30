@@ -336,13 +336,16 @@ export const SearchableSelect = React.memo(function SearchableSelect({
             id={listboxId}
             role="listbox"
             dir="rtl"
+            data-erp-portal="true"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
             style={{
               position: 'fixed',
               top: coords.flipUp ? undefined : coords.top,
               bottom: coords.flipUp ? window.innerHeight - coords.top : undefined,
               left: coords.left,
               width: coords.width,
-              zIndex: 9999,
+              zIndex: 10050,
             }}
             onKeyDown={handleKeyDown}
             className="rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-[#0c1427] overflow-hidden animate-fade-in"

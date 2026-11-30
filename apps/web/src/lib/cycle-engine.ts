@@ -1476,6 +1476,63 @@ export function createDebitNoteAndPost(body: any): any {
 // 4. Fixed Assets, Custody Assignment & Depreciation Cycle
 // ============================================================================
 
+export function buildAssetDepreciationSchedule(asset: any): any[] {
+  if (!asset) return [];
+  const cost = Number(asset.costBase || 0);
+  const residual = Number(asset.residualValueBase || 0);
+  const depreciable = Math.max(0, cost - residual);
+  const life = Math.max(1, Math.min(Number(asset.usefulLifeMonths || 36), 120));
+  const startIso = String(asset.depreciationStart || asset.purchaseDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  const [startYear, startMonth] = startIso.split('-').map((n: string) => Number(n));
+  const baseYear = Number.isFinite(startYear) && startYear > 1990 ? startYear : new Date().getFullYear();
+  const baseMonth = Number.isFinite(startMonth) && startMonth >= 1 && startMonth <= 12 ? startMonth : 1;
+
+  const postedRuns = getEntityList<any>('depreciation_runs', []).filter((r) => r.status === 'POSTED');
+  const postedByMonth = new Map<string, { runNo: number; periodId: string; amount: number }>();
+  for (const r of postedRuns) {
+    const ln = (Array.isArray(r.lines) ? r.lines : []).find((x: any) => x.assetId === asset.id);
+    if (ln) {
+      const mKey = String(ln.month || '').slice(0, 7);
+      if (mKey) {
+        postedByMonth.set(mKey, {
+          runNo: Number(r.runNo || 1),
+          periodId: r.fiscalPeriodId || '',
+          amount: Number(ln.amountBase || ln.amount || 0),
+        });
+      }
+    }
+  }
+
+  const rows: any[] = [];
+  let accum = 0;
+  const monthlyStd = life > 0 ? round2(depreciable / life) : 0;
+  for (let i = 0; i < life; i++) {
+    const totalMonths = baseMonth - 1 + i;
+    const yr = baseYear + Math.floor(totalMonths / 12);
+    const mo = (totalMonths % 12) + 1;
+    const ym = `${yr}-${String(mo).padStart(2, '0')}`;
+    const postedInfo = postedByMonth.get(ym);
+    const remaining = Math.max(0, round2(depreciable - accum));
+    const amt = postedInfo ? postedInfo.amount : i === life - 1 ? remaining : Math.min(remaining, monthlyStd);
+    if (amt <= 0 && !postedInfo && remaining <= 0) break;
+    accum = round2(accum + amt);
+    const nbv = round2(Math.max(residual, cost - accum));
+    rows.push({
+      month: `${ym}-01`,
+      periodId: postedInfo?.periodId || `fp-${ym}`,
+      amount: amt.toFixed(2),
+      amountBase: amt.toFixed(2),
+      accumulated: accum.toFixed(2),
+      accumulatedBase: accum.toFixed(2),
+      netBookValue: nbv.toFixed(2),
+      netBookValueBase: nbv.toFixed(2),
+      posted: Boolean(postedInfo),
+      runNo: postedInfo?.runNo || null,
+    });
+  }
+  return rows;
+}
+
 export function createAssetItem(body: any): any {
   const cats = getEntityList<any>('asset_categories', []);
   const emps = getEntityList<any>('employees', []);
@@ -1485,8 +1542,10 @@ export function createAssetItem(body: any): any {
   const acqCost = Number(body.acquisitionCost ?? body.costBase ?? body.cost ?? 0);
   const currencyCode = body.currencyCode || 'SAR';
   const purchaseDate = (body.purchaseDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
-  const fxRate = Number(body.exchangeRate || 0);
-  const costBase = fxRate > 0 ? round2(acqCost * fxRate) : round2(convertToBase(acqCost, currencyCode, purchaseDate).amountBase);
+  const fxRateInput = Number(body.exchangeRate || 0);
+  const autoFx = convertToBase(1, currencyCode, purchaseDate).rate || 1;
+  const effectiveFx = fxRateInput > 0 ? fxRateInput : autoFx;
+  const costBase = round2(acqCost * effectiveFx);
   const residualValueBase = round2(Number(body.residualValueBase || 0));
   const usefulLifeMonths = Number(body.usefulLifeMonths || cat?.defaultUsefulLifeMonths || 36);
 
@@ -1502,6 +1561,7 @@ export function createAssetItem(body: any): any {
     depreciationStart: body.depreciationStart || purchaseDate,
     acquisitionCost: acqCost.toFixed(2),
     currencyCode,
+    exchangeRate: effectiveFx.toFixed(4),
     costBase: costBase.toFixed(2),
     residualValueBase: residualValueBase.toFixed(2),
     accumulatedBase: '0.00',
@@ -1522,16 +1582,20 @@ export function createAssetItem(body: any): any {
       employeeId: emp.id,
       employeeCode: emp.code,
       employeeName: emp.fullNameAr,
+      effectiveFrom: purchaseDate,
+      effectiveTo: null,
       assignedDate: purchaseDate,
       returnedDate: null,
       conditionOut: 'جيد جداً',
       conditionIn: null,
     }] : [],
-    schedule: [],
+    schedule: [] as any[],
     status: body.status || 'DRAFT',
     notes: body.notes || null,
     createdAt: new Date().toISOString(),
   };
+
+  asset.schedule = buildAssetDepreciationSchedule(asset);
 
   saveEntityItem('assets', asset);
   recordAudit({
@@ -1782,7 +1846,10 @@ export function executeDepreciationRun(body: any): any {
   });
 
   // Update asset accumulated balances
+  const existingRuns = getEntityList<any>('depreciation_runs', []);
+  const nextRunNo = existingRuns.length + 1;
   const assets = getEntityList<any>('assets', []);
+  const touchedAssetIds = new Set<string>();
   for (const line of preview.lines) {
     const a = assets.find((x) => x.id === line.assetId);
     if (!a) continue;
@@ -1792,17 +1859,13 @@ export function executeDepreciationRun(body: any): any {
     const nbv = round2(Number(a.costBase || 0) - newAccum);
     a.accumulatedBase = newAccum.toFixed(2);
     a.netBookValueBase = nbv.toFixed(2);
-    a.schedule = [
-      ...(Array.isArray(a.schedule) ? a.schedule : []),
-      { periodId: period?.id, periodName: preview.periodName, month: line.month, amountBase: line.amountBase, accumulatedBase: a.accumulatedBase, netBookValueBase: a.netBookValueBase },
-    ];
+    touchedAssetIds.add(a.id);
     saveEntityItem('assets', a);
   }
 
-  const existingRuns = getEntityList<any>('depreciation_runs', []);
   const run = {
     id: uid('dep'),
-    runNo: existingRuns.length + 1,
+    runNo: nextRunNo,
     runCode: preview.runCode,
     fiscalPeriodId: period?.id,
     periodName: preview.periodName,
@@ -1816,6 +1879,15 @@ export function executeDepreciationRun(body: any): any {
   };
 
   saveEntityItem('depreciation_runs', run);
+  // Refresh full schedule (now marking this run as posted)
+  const freshAssets = getEntityList<any>('assets', []);
+  for (const aId of touchedAssetIds) {
+    const targetA = freshAssets.find((x) => x.id === aId);
+    if (targetA) {
+      targetA.schedule = buildAssetDepreciationSchedule(targetA);
+      saveEntityItem('assets', targetA);
+    }
+  }
   recordAudit({
     action: 'POST_DEPRECIATION_RUN',
     schemaName: 'assets',
@@ -1854,6 +1926,14 @@ export function cancelDepreciationRunItem(runId: string, reason?: string): any {
   run.status = 'CANCELLED';
   run.cancelReason = reason || 'إلغاء التشغيل';
   saveEntityItem('depreciation_runs', run);
+  const assetsAfter = getEntityList<any>('assets', []);
+  for (const line of Array.isArray(run.lines) ? run.lines : []) {
+    const a = assetsAfter.find((x) => x.id === line.assetId);
+    if (a) {
+      a.schedule = buildAssetDepreciationSchedule(a);
+      saveEntityItem('assets', a);
+    }
+  }
   return run;
 }
 

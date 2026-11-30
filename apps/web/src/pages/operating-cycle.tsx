@@ -22,7 +22,7 @@ export function OperatingCycleHubPage() {
   const qEmps = useQuery({ queryKey: ['cycle-emps'], queryFn: () => api.get<Page<any>>('/employees', { pageSize: 200 }) });
   const qCostSheet = useQuery({ queryKey: ['cycle-cost', periodId], queryFn: () => api.get<any>('/cost-sheet', periodId ? { periodId } : {}) });
   const qPrices = useQuery({ queryKey: ['cycle-prices'], queryFn: () => api.get<Page<any>>('/service-prices', { pageSize: 200 }) });
-  const qAllocs = useQuery({ queryKey: ['cycle-allocs'], queryFn: () => api.get<Page<any>>('/assignments', { pageSize: 200 }) });
+  const qAllocs = useQuery({ queryKey: ['cycle-allocs', periodId], queryFn: () => api.get<Page<any>>('/assignments', periodId ? { periodId, pageSize: 200 } : { pageSize: 200 }) });
   const qVars = useQuery({ queryKey: ['cycle-vars', periodId], queryFn: () => api.get<Page<any>>('/monthly-variables', { periodId, pageSize: 200 }) });
   const qEmpProf = useQuery({ queryKey: ['cycle-emp-prof', periodId], queryFn: () => api.get<any>('/profitability/employees', periodId ? { periodId } : {}) });
   const qPrjProf = useQuery({ queryKey: ['cycle-prj-prof', periodId], queryFn: () => api.get<any[]>('/profitability/projects', periodId ? { periodId } : {}) });
@@ -48,7 +48,8 @@ export function OperatingCycleHubPage() {
   const overhead = qOverhead.data ?? {};
 
   const activeEmps = empList.filter((e) => e.status === 'ACTIVE');
-  const overAllocs = allocRows.filter((a) => a.status === 'ACTIVE' && a.isOverAllocated);
+  const activeAllocs = allocRows.filter((a) => !a.endDate || a.status === 'ACTIVE');
+  const overAllocs = activeAllocs.filter((a) => a.isOverAllocated);
   const draftVars = varRows.filter((v) => v.status === 'DRAFT');
   const projectLinkedVars = varRows.filter((v) => v.projectId && (v.status === 'APPROVED' || v.status === 'POSTED'));
   const totalProjectVars = projectLinkedVars.reduce((s, v) => s + Number(v.computedAmount || 0), 0);
@@ -128,7 +129,7 @@ export function OperatingCycleHubPage() {
       stage: 'المرحلة 2: أثناء الشهر — التخصيص والمتغيرات',
       color: 'cyan',
       steps: [
-        { label: 'توزيع الكوادر ومنع تجاوز الطاقة (>100%)', ok: allocRows.length > 0 && overAllocs.length === 0, info: overAllocs.length > 0 ? `${overAllocs.length} تخصيص متجاوز!` : `${allocRows.filter((a) => a.status === 'ACTIVE').length} تخصيص منضبط`, to: '/prj/utilization' },
+        { label: 'توزيع الكوادر ومنع تجاوز الطاقة (>100%)', ok: activeAllocs.length > 0 && overAllocs.length === 0, info: overAllocs.length > 0 ? `${overAllocs.length} تخصيص متجاوز!` : `${activeAllocs.length} تخصيص منضبط`, to: '/prj/utilization' },
         { label: 'تسجيل ساعات الإضافي والمكافآت والأجر الإضافي', ok: draftVars.length === 0, info: draftVars.length > 0 ? `${draftVars.length} مسودة بانتظار الاعتماد` : `${varRows.length} متغير معتمد`, to: '/pay/variables' },
         { label: 'متابعة السلف وأقساط الشهر والتأجيلات', ok: true, info: 'مفصولة عن تكلفة المشاريع تلقائياً', to: '/pay/loans' },
       ],
@@ -139,7 +140,7 @@ export function OperatingCycleHubPage() {
       steps: [
         { label: 'اعتماد المتغيرات وترحيل مسيّر الرواتب', ok: postedPayrollCount > 0, info: postedPayrollCount > 0 ? `${postedPayrollCount} مسيّر مرحّل` : 'بانتظار ترحيل المسيّر', to: '/pay/runs' },
         { label: 'تشغيل دورة الإيرادات والتسويات بأثر رجعي', ok: periodRevCount > 0, info: `${periodRevCount} دورة إيراد • ${retroRows.length} تسوية`, to: '/rev/revenue' },
-        { label: 'مراجعة الربحية ثلاثية المستويات والأوفرهيد', ok: prjProfRows.length > 0 || empProfRows.length > 0, info: `صافي ${fm(empSummary.totalNetProfit ?? 0)} ${fx.targetCurrency}`, to: '/rev/profitability' },
+        { label: 'مراجعة الربحية ثلاثية المستويات والأوفرهيد', ok: prjProfRows.length > 0 || empProfRows.length > 0, info: `صافي ${fm(empSummary.totalNetProfit ?? empSummary.totalProfitBase ?? 0)} ${fx.targetCurrency}`, to: '/rev/profitability' },
       ],
     },
     {
@@ -169,8 +170,8 @@ export function OperatingCycleHubPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="دورة التشغيل الشهرية والأسئلة الإدارية الـ 10"
-        subtitle="التنفيذ المتكامل لدليل الأعمال لشركات الموارد البشرية والتقنية (Sections 31, 32 & 33) — متابعة دورة الشهر وكفاية تسعير الخدمة."
+        title="دورة التشغيل الشهرية والمؤشرات التنفيذية"
+        subtitle="التنفيذ المتكامل لدورة العمل الشهرية للشركات التقنية والخدمية — متابعة خطوات التشغيل وكفاية تسعير الخدمة والربحية."
         icon={Sparkles}
         actions={
           <div className="flex flex-wrap items-center gap-2">

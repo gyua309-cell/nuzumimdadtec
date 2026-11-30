@@ -359,21 +359,21 @@ export function EmployeeAllocationDaysReportPage() {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="table">
+            <table className="table text-[11.5px] [&_th]:px-2 [&_td]:px-2">
               <thead>
                 <tr className="bg-slate-50 dark:bg-slate-800/60 text-slate-700 dark:text-slate-200">
                   <th>الموظف / المبرمج</th>
-                  <th>المشروع التعاقدي والعميل</th>
-                  <th>طريقة التوزيع</th>
-                  <th className="num">الأيام المخصصة</th>
+                  <th>المشروع والعميل</th>
+                  <th>الطريقة</th>
+                  <th className="num">الأيام</th>
                   <th className="num">النسبة %</th>
-                  <th className="num">أيام التفرغ</th>
-                  <th className="num">سعر الخدمة</th>
-                  <th className="num">تكلفة الموظف للمشروع</th>
-                  <th className="num">الإيراد المحقق</th>
-                  <th className="num">مجمل الربح</th>
-                  <th className="num">الهامش %</th>
-                  <th className="text-center">حالة الفاتورة</th>
+                  <th className="num">التفرغ</th>
+                  <th className="num">السعر</th>
+                  <th className="num">التكلفة</th>
+                  <th className="num">الإيراد</th>
+                  <th className="num">الربح</th>
+                  <th className="num">الهامش</th>
+                  <th className="text-center">الفوترة</th>
                   <th className="text-center print:hidden">إجراء</th>
                 </tr>
               </thead>

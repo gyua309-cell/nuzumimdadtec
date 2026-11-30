@@ -34,6 +34,7 @@ import {
   computePeakAllocationOverlapPct,
   evaluatePeriodClosingChecks,
   isAssignmentActiveInPeriod,
+  isServicePriceActiveForPeriod,
   matchesEmployee,
   matchesProject,
   replaceEmployeeAssignmentsInPeriod,
@@ -57,6 +58,7 @@ import {
   addCustodyExpenseLine,
   assignAssetCustody,
   autoGenerateSalesInvoicesFromAssignments,
+  buildAssetDepreciationSchedule,
   buildZatcaUblXml,
   cancelDepreciationRunItem,
   cancelInterBankTransfer,
@@ -1194,11 +1196,32 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
           return emp;
         }
 
+        if (subAction === 'appraisals' && method === 'POST') {
+          const newAppr = {
+            id: uid('apr'),
+            periodName: body.periodName || new Date().toISOString().slice(0, 7),
+            reviewDate: body.reviewDate || new Date().toISOString().slice(0, 10),
+            score: Number(body.score || 4.5),
+            ratingLabel: Number(body.score || 4.5) >= 4.5 ? 'ممتاز' : Number(body.score || 4.5) >= 3.5 ? 'جيد جداً' : Number(body.score || 4.5) >= 2.5 ? 'جيد' : 'يحتاج تطوير',
+            reviewerName: body.reviewerName || 'المدير التنفيذي',
+            strengths: body.strengths || '',
+            goals: body.goals || '',
+            recommendation: body.recommendation || 'NONE',
+            notes: body.notes || '',
+            createdAt: new Date().toISOString(),
+          };
+          emp.appraisals = [newAppr, ...(Array.isArray(emp.appraisals) ? emp.appraisals : [])];
+          saveEntityItem('employees', emp);
+          recordAudit({ action: 'CREATE_APPRAISAL', schemaName: 'hr', tableName: 'employee_appraisals', entityId: emp.id, newValues: newAppr, reason: `تقييم أداء للموظف ${emp.fullNameAr} (${newAppr.periodName})` });
+          return newAppr;
+        }
+
         if (method === 'DELETE' && subAction && subId) {
           const arrKey = subAction === 'compensations' ? 'compensations'
                        : subAction === 'placements' ? 'placements'
                        : subAction === 'cost-profiles' ? 'costProfiles'
                        : subAction === 'overrides' ? 'overrides'
+                       : subAction === 'appraisals' ? 'appraisals'
                        : subAction === 'documents' ? 'documents' : null;
           if (arrKey && Array.isArray(emp[arrKey])) {
             emp[arrKey] = emp[arrKey].filter((x: any) => x.id !== subId);
@@ -1267,7 +1290,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       }
     }
 
-    // --- 1.2 Service Prices End Route (Business Process Section 6 & 8) ---
+    // --- 1.2 Service Prices End & Delete Routes (Business Process Section 6 & 8) ---
     if (path.startsWith('/service-prices/') && path.endsWith('/end') && method === 'POST') {
       const spId = path.split('?')[0].split('/')[2];
       const list = getEntityList<any>('service_prices', []);
@@ -1275,6 +1298,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       if (idx >= 0) {
         const endDate = body?.effectiveTo || body?.endDate || new Date().toISOString().slice(0, 10);
         list[idx].effectiveTo = endDate;
+        list[idx].endedManually = true;
         saveEntityItem('service_prices', list[idx]);
         recordAudit({
           action: 'END_SERVICE_PRICE',
@@ -1289,6 +1313,23 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       }
     }
 
+    if (path.startsWith('/service-prices/') && method === 'DELETE') {
+      const spId = path.split('?')[0].split('/')[2];
+      const existing = getEntityList<any>('service_prices', []).find((s) => s.id === spId);
+      if (spId) deleteEntityItem('service_prices', spId);
+      if (existing) {
+        recordAudit({
+          action: 'DELETE',
+          schemaName: 'revenue',
+          tableName: 'service_prices',
+          entityId: spId,
+          oldValues: existing,
+          reason: `حذف تسعيرة الخدمة للموظف ${existing.employeeName || ''}`,
+        });
+      }
+      return { success: true };
+    }
+
     // --- 2. Robust Assignment Mutations (Business Process Section 7 & 11 + Monthly Split Planner) ---
     if (path.startsWith('/assignments')) {
       const cleanP = path.split('?')[0].replace(/\/$/, '');
@@ -1301,7 +1342,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         const emps = getEntityList<any>('employees', []);
         const projects = getEntityList<any>('projects', []);
         const clients = getEntityList<any>('clients', defaultClients);
-        const servicePrices = getEntityList<any>('service_prices', []).filter((sp: any) => !sp.effectiveTo);
+        const servicePrices = getEntityList<any>('service_prices', []).filter((sp: any) => isServicePriceActiveForPeriod(sp, period));
         const emp = emps.find((e) => e.id === planBody.employeeId || e.code === planBody.employeeId);
         if (!emp) throw new Error('الموظف غير موجود');
 
@@ -1529,10 +1570,10 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         assertPeriodOpen(nextStart, 'تعديل تخصيص موظف');
         const emps = getEntityList('employees', []);
         const projects = getEntityList('projects', []);
-        const servicePrices = getEntityList('service_prices', []).filter((sp: any) => !sp.effectiveTo);
+        const period = resolvePeriodByIdOrDate(null, nextStart);
+        const servicePrices = getEntityList('service_prices', []).filter((sp: any) => isServicePriceActiveForPeriod(sp, period));
         const emp = emps.find((e) => e.id === (body?.employeeId || existing.employeeId) || e.code === existing.employeeCode);
         const prj = projects.find((p) => p.id === (body?.projectId || existing.projectId) || p.code === existing.projectCode);
-        const period = resolvePeriodByIdOrDate(null, nextStart);
         const mergedInput = { ...existing, ...body, startDate: nextStart, endDate: nextEnd };
         const econ = computeAssignmentEconomics({
           assignment: mergedInput,
@@ -1578,13 +1619,13 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         const emps = getEntityList('employees', []);
         const projects = getEntityList('projects', []);
         const clients = getEntityList('clients', defaultClients);
-        const servicePrices = getEntityList('service_prices', []).filter((sp: any) => !sp.effectiveTo);
-        const emp = emps.find((e) => e.id === body.employeeId || e.code === body.employeeId);
-        const prj = projects.find((p) => p.id === body.projectId || p.code === body.projectId);
-        const cli = clients.find((c: any) => c.id === (body.clientId || prj?.clientId));
         const startDateStr = body.startDate || body.effectiveFrom || new Date().toISOString().slice(0, 10);
         const endDateStr = body.endDate || body.effectiveTo || null;
         const period = resolvePeriodByIdOrDate(null, startDateStr);
+        const servicePrices = getEntityList('service_prices', []).filter((sp: any) => isServicePriceActiveForPeriod(sp, period));
+        const emp = emps.find((e) => e.id === body.employeeId || e.code === body.employeeId);
+        const prj = projects.find((p) => p.id === body.projectId || p.code === body.projectId);
+        const cli = clients.find((c: any) => c.id === (body.clientId || prj?.clientId));
 
         const econ = computeAssignmentEconomics({
           assignment: body,
@@ -1666,6 +1707,12 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       const isPeriod = computeIncomeStatement({ from: periodObj.startDate, to: periodObj.endDate });
       const bsPeriod = computeBalanceSheet({ asOf: periodObj.endDate });
       const profOverview = getDemoFallback(`/reports/profitability/overview?periodId=${periodId}`);
+      const baseOhPolicy = getOverheadPolicy();
+      const totalOhPool = (profOverview?.profitability?.employees ?? profOverview?.employees ?? []).reduce(
+        (s: number, e: any) => s + Number(e.overheadBase || e.overheadCostBase || 0),
+        0,
+      );
+      const totalPeriodExp = (Number(isPeriod?.directCost || 0) + Number(isPeriod?.operatingExpenses || 0)).toFixed(2);
       const snapData = {
         periodId,
         periodName: periodObj.name,
@@ -1674,9 +1721,19 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         closingDate: new Date().toISOString(),
         closedBy: 'المدير التنفيذي',
         checks: checks.results,
-        overheadPolicy: getOverheadPolicy(),
+        overheadPolicy: {
+          ...baseOhPolicy,
+          allocationMethod: baseOhPolicy.method,
+          totalPoolAmount: totalOhPool.toFixed(2),
+        },
         trialBalance: { financial: tbFinancial },
-        incomeStatement: { period: isPeriod },
+        incomeStatement: {
+          period: {
+            ...isPeriod,
+            totalRevenue: isPeriod?.revenue ?? '0.00',
+            totalExpense: totalPeriodExp,
+          },
+        },
         balanceSheet: bsPeriod,
         profitability: profOverview,
       };
@@ -2010,28 +2067,21 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       }
     }
 
-    // --- 2.38 Payroll Run Execution, Bank Payment & Reversal (Business Process Section 12-16 & Accounting) ---
+    // --- 2.38 Payroll Run Execution (Draft -> Approve -> Post), Bank Payment & Reversal ---
     if (path.startsWith('/payroll-runs/') && path.endsWith('/pay') && method === 'POST') {
       const runId = path.split('?')[0].split('/')[2];
       return payPayrollRunFromBank(runId, body);
     }
 
-    if (path.split('?')[0] === '/payroll-runs' && method === 'POST') {
-      const targetPeriodId = body?.periodId || body?.fiscalPeriodId;
-      const period = assertPeriodOpen(targetPeriodId, 'تشغيل مسيّر الرواتب');
-      const resolvedPeriod = period || resolvePeriodByIdOrDate(targetPeriodId, null);
-      const existing = getEntityList<any>('payroll_runs', []).find((r) => r.fiscalPeriodId === resolvedPeriod?.id && r.status === 'POSTED');
-      if (existing) {
-        throw new Error(`تم تشغيل مسيّر الرواتب للفترة (${resolvedPeriod?.name}) مسبقاً؛ ألغِه أولاً لإعادة التشغيل.`);
-      }
-
-      const preview = getDemoFallback(`/payroll-runs/preview?periodId=${resolvedPeriod?.id || ''}`);
-      if (!preview.lines || preview.lines.length === 0) {
-        throw new Error('لا يوجد موظفون نشطون لحساب مسيّر الرواتب في هذه الفترة.');
-      }
-
+    const finalizePayrollRunPosting = (
+      resolvedPeriod: any,
+      preview: any,
+      existingDraft?: any,
+    ) => {
       const runCount = getEntityList('payroll_runs', []).length + 1;
-      const runNo = `PAY-${(resolvedPeriod?.startDate || new Date().toISOString()).slice(0, 7).replace('-', '')}-${String(runCount).padStart(2, '0')}`;
+      const runNo =
+        existingDraft?.runNo ||
+        `PAY-${(resolvedPeriod?.startDate || new Date().toISOString()).slice(0, 7).replace('-', '')}-${String(runCount).padStart(2, '0')}`;
       const todayIso = new Date().toISOString().slice(0, 10);
       const entryDate = resolvedPeriod
         ? (todayIso >= resolvedPeriod.startDate && todayIso <= resolvedPeriod.endDate ? todayIso : resolvedPeriod.endDate)
@@ -2042,7 +2092,6 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       const netPayable = Number(preview.netPayableBase || 0);
       const otherDeductions = Math.max(0, totalGross - totalLoanDed - netPayable);
 
-      // Smart Project-Level Labor Cost Split vs Bench Time Cost based on active period assignments!
       const allEmps = getEntityList<any>('employees', []);
       const activeAsgs = getEntityList<any>('assignments', []).filter((a) => isAssignmentActiveInPeriod(a, resolvedPeriod));
       const jeLines: Array<{ accountCode: string; debit: number; credit: number; employeeId?: string; projectId?: string; description?: string }> = [];
@@ -2091,7 +2140,6 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         }
       }
 
-      // Ensure exact penny rounding match with totalGross
       const drDiff = Math.round((totalGross - (allocatedSum + benchSum)) * 100) / 100;
       if (Math.abs(drDiff) >= 0.01 && jeLines.length > 0) {
         jeLines[0].debit = Math.round((jeLines[0].debit + drDiff) * 100) / 100;
@@ -2119,8 +2167,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         lines: jeLines,
       });
 
-      const runId = uid('payrun');
-      // Mark due PENDING loan installments in this period as DEDUCTED
+      const runId = existingDraft?.id || uid('payrun');
       const loans = getEntityList<any>('loans', []);
       for (const loan of loans) {
         if (loan.status !== 'ACTIVE') continue;
@@ -2140,6 +2187,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       }
 
       const runItem = {
+        ...(existingDraft || {}),
         id: runId,
         runNo,
         fiscalPeriodId: resolvedPeriod?.id,
@@ -2152,7 +2200,8 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         journalEntryId: je.id,
         journalEntryNo: je.entryNo,
         status: 'POSTED',
-        createdAt: new Date().toISOString(),
+        postedAt: new Date().toISOString(),
+        createdAt: existingDraft?.createdAt || new Date().toISOString(),
         lines: preview.lines,
       };
       saveEntityItem('payroll_runs', runItem);
@@ -2165,6 +2214,74 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         reason: `ترحيل مسيّر الرواتب ${runNo} للفترة ${resolvedPeriod?.name}`,
       });
       return runItem;
+    };
+
+    if (path.startsWith('/payroll-runs/') && path.endsWith('/approve') && method === 'POST') {
+      const runId = path.split('?')[0].split('/')[2];
+      const runs = getEntityList<any>('payroll_runs', []);
+      const r = runs.find((x) => x.id === runId);
+      if (!r) throw new Error('مسيّر الرواتب غير موجود');
+      assertPeriodOpen(r.fiscalPeriodId, 'اعتماد مسيّر الرواتب');
+      r.status = 'APPROVED';
+      r.approvedAt = new Date().toISOString();
+      r.approvedBy = 'المدير التنفيذي';
+      saveEntityItem('payroll_runs', r);
+      recordAudit({ action: 'APPROVE_PAYROLL_RUN', schemaName: 'pay', tableName: 'payroll_runs', entityId: runId, oldValues: { status: 'DRAFT' }, newValues: { status: 'APPROVED' }, reason: `اعتماد مسيّر الرواتب ${r.runNo}` });
+      return r;
+    }
+
+    if (path.startsWith('/payroll-runs/') && path.endsWith('/post') && method === 'POST') {
+      const runId = path.split('?')[0].split('/')[2];
+      const runs = getEntityList<any>('payroll_runs', []);
+      const r = runs.find((x) => x.id === runId);
+      if (!r) throw new Error('مسيّر الرواتب غير موجود');
+      if (r.status === 'POSTED') return r;
+      const period = assertPeriodOpen(r.fiscalPeriodId, 'ترحيل مسيّر الرواتب');
+      const existingPosted = runs.find((x) => x.fiscalPeriodId === r.fiscalPeriodId && x.status === 'POSTED');
+      if (existingPosted) {
+        throw new Error(`يوجد مسيّر مرحّل مسبقاً لهذه الفترة (${existingPosted.runNo}).`);
+      }
+      const preview = getDemoFallback(`/payroll-runs/preview?periodId=${r.fiscalPeriodId || ''}`);
+      return finalizePayrollRunPosting(period || resolvePeriodByIdOrDate(r.fiscalPeriodId, null), preview, r);
+    }
+
+    if (path.split('?')[0] === '/payroll-runs' && method === 'POST') {
+      const targetPeriodId = body?.periodId || body?.fiscalPeriodId;
+      const period = assertPeriodOpen(targetPeriodId, 'تشغيل مسيّر الرواتب');
+      const resolvedPeriod = period || resolvePeriodByIdOrDate(targetPeriodId, null);
+      const existing = getEntityList<any>('payroll_runs', []).find((r) => r.fiscalPeriodId === resolvedPeriod?.id && r.status === 'POSTED');
+      if (existing) {
+        throw new Error(`تم تشغيل مسيّر الرواتب للفترة (${resolvedPeriod?.name}) مسبقاً؛ ألغِه أولاً لإعادة التشغيل.`);
+      }
+
+      const preview = getDemoFallback(`/payroll-runs/preview?periodId=${resolvedPeriod?.id || ''}`);
+      if (!preview.lines || preview.lines.length === 0) {
+        throw new Error('لا يوجد موظفون نشطون لحساب مسيّر الرواتب في هذه الفترة.');
+      }
+
+      if (body?.saveAsDraft === true || body?.status === 'DRAFT') {
+        const runCount = getEntityList('payroll_runs', []).length + 1;
+        const runNo = `PAY-${(resolvedPeriod?.startDate || new Date().toISOString()).slice(0, 7).replace('-', '')}-${String(runCount).padStart(2, '0')}`;
+        const draftRun = {
+          id: uid('payrun'),
+          runNo,
+          fiscalPeriodId: resolvedPeriod?.id,
+          periodName: resolvedPeriod?.name || 'الفترة الحالية',
+          employeeCount: preview.employeeCount,
+          totalSalaryBase: preview.totalSalaryBase,
+          totalVariablesBase: preview.totalVariablesBase,
+          totalLoanDeductionsBase: preview.totalLoanDeductionsBase,
+          netPayableBase: preview.netPayableBase,
+          status: 'DRAFT',
+          createdAt: new Date().toISOString(),
+          lines: preview.lines,
+        };
+        saveEntityItem('payroll_runs', draftRun);
+        recordAudit({ action: 'CREATE', schemaName: 'pay', tableName: 'payroll_runs', entityId: draftRun.id, newValues: { runNo, status: 'DRAFT' }, reason: `حفظ مسودة مسيّر الرواتب ${runNo}` });
+        return draftRun;
+      }
+
+      return finalizePayrollRunPosting(resolvedPeriod, preview);
     }
 
     if (path.startsWith('/payroll-runs/') && path.endsWith('/cancel') && method === 'POST') {
@@ -2521,8 +2638,127 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       return retroItem;
     }
 
+    const cleanActionPath = path.split('?')[0].replace(/\/$/, '');
+
+    // --- HR Leaves, Absences & Unpaid Payroll Sync ---
+    if (cleanActionPath === '/leaves' && method === 'POST') {
+      const emps = getEntityList<any>('employees', []);
+      const emp = emps.find((e) => e.id === body?.employeeId || e.code === body?.employeeId);
+      if (!emp) throw new Error('يرجى تحديد الموظف لطلب الإجازة');
+      const sDate = String(body.startDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+      const eDate = String(body.endDate || sDate).slice(0, 10);
+      if (eDate < sDate) throw new Error('تاريخ نهاية الإجازة لا يمكن أن يسبق تاريخ البداية');
+      const diffMs = Date.parse(`${eDate}T00:00:00Z`) - Date.parse(`${sDate}T00:00:00Z`);
+      const autoDays = Math.max(1, Math.round(diffMs / 86_400_000) + 1);
+      const daysCount = Math.max(1, Number(body.daysCount || autoDays));
+      const lvItem = {
+        id: body.id || uid('lv'),
+        employeeId: emp.id,
+        employeeCode: emp.code || '',
+        employeeName: emp.fullNameAr || 'موظف',
+        leaveType: body.leaveType || 'ANNUAL',
+        startDate: sDate,
+        endDate: eDate,
+        daysCount,
+        reason: body.reason || 'طلب إجازة',
+        status: body.autoApprove ? 'APPROVED' : 'PENDING',
+        createdAt: new Date().toISOString(),
+      };
+      saveEntityItem('leaves', lvItem);
+      recordAudit({
+        action: 'UPSERT_LEAVE',
+        schemaName: 'hr',
+        tableName: 'leaves',
+        entityId: lvItem.id,
+        newValues: lvItem,
+        reason: `تسجيل ${lvItem.leaveType} للموظف ${lvItem.employeeName} (${lvItem.daysCount} يوم)`,
+      });
+      if (lvItem.status === 'APPROVED') {
+        return getDemoFallback(`/leaves/${lvItem.id}/approve`, 'POST', { reason: lvItem.reason });
+      }
+      return lvItem;
+    }
+
+    if (cleanActionPath.startsWith('/leaves/') && (cleanActionPath.endsWith('/approve') || cleanActionPath.endsWith('/reject') || cleanActionPath.endsWith('/cancel'))) {
+      const segs = cleanActionPath.split('/').filter(Boolean);
+      const lvId = segs[1];
+      const act = segs[2];
+      const leaves = getEntityList<any>('leaves', []);
+      const lv = leaves.find((l) => l.id === lvId);
+      if (!lv) throw new Error('سجل الإجازة غير موجود');
+
+      if (act === 'approve') {
+        lv.status = 'APPROVED';
+        lv.approvedAt = new Date().toISOString();
+        lv.approvedBy = 'المدير التنفيذي';
+        // Sync UNPAID leave automatic deduction into monthly_variables
+        if (lv.leaveType === 'UNPAID') {
+          const emps = getEntityList<any>('employees', []);
+          const emp = emps.find((e) => e.id === lv.employeeId || e.code === lv.employeeCode);
+          const period = resolvePeriodByIdOrDate(null, lv.startDate);
+          const salBase = Number(emp?.basicSalary || 0);
+          const dailyRate = Math.round((salBase / 22) * 100) / 100;
+          const totalDed = Math.round(dailyRate * Number(lv.daysCount || 1) * 100) / 100;
+          const existingMvs = getEntityList<any>('monthly_variables', []).filter((m) => m.leaveId !== lv.id);
+          const dedMv = {
+            id: uid('mv'),
+            leaveId: lv.id,
+            employeeId: lv.employeeId,
+            employeeCode: lv.employeeCode,
+            employeeName: lv.employeeName,
+            variableTypeId: 'vt-deduction',
+            variableTypeName: 'خصم غياب أو إجازة بدون راتب',
+            category: 'DEDUCTION',
+            calcMethod: 'DAYS_RATE',
+            fiscalPeriodId: period?.id || 'fp-2026-11',
+            periodName: period?.name || '',
+            days: Number(lv.daysCount || 1),
+            rate: dailyRate,
+            multiplier: '1.0',
+            computedAmount: totalDed.toFixed(2),
+            amount: totalDed.toFixed(2),
+            currencyCode: emp?.salaryCurrency || 'SAR',
+            reason: `خصم إجازة بدون راتب معتمدة (${lv.startDate} → ${lv.endDate})`,
+            status: 'APPROVED',
+            approvedAt: new Date().toISOString(),
+            createdAt: new Date().toISOString(),
+          };
+          replaceEntityList('monthly_variables', [dedMv, ...existingMvs]);
+          lv.linkedDeductionId = dedMv.id;
+          lv.linkedDeductionAmount = dedMv.computedAmount;
+        }
+        saveEntityItem('leaves', lv);
+        recordAudit({ action: 'APPROVE_LEAVE', schemaName: 'hr', tableName: 'leaves', entityId: lv.id, newValues: { status: 'APPROVED', linkedDeductionAmount: lv.linkedDeductionAmount || null }, reason: body?.reason || `اعتماد إجازة ${lv.employeeName}` });
+        return lv;
+      } else {
+        lv.status = act === 'reject' ? 'REJECTED' : 'CANCELLED';
+        lv.rejectReason = body?.reason || (act === 'reject' ? 'مرفوض' : 'ملغى');
+        if (lv.linkedDeductionId) {
+          const remaining = getEntityList<any>('monthly_variables', []).filter((m) => m.id !== lv.linkedDeductionId && m.leaveId !== lv.id);
+          replaceEntityList('monthly_variables', remaining);
+        }
+        saveEntityItem('leaves', lv);
+        recordAudit({ action: act === 'reject' ? 'REJECT_LEAVE' : 'CANCEL_LEAVE', schemaName: 'hr', tableName: 'leaves', entityId: lv.id, newValues: { status: lv.status }, reason: lv.rejectReason });
+        return lv;
+      }
+    }
+
+    if (cleanActionPath.startsWith('/leaves/') && method === 'DELETE') {
+      const lvId = cleanActionPath.split('/').filter(Boolean)[1];
+      const existing = getEntityList<any>('leaves', []).find((l) => l.id === lvId);
+      if (lvId) deleteEntityItem('leaves', lvId);
+      if (existing?.linkedDeductionId) {
+        replaceEntityList('monthly_variables', getEntityList<any>('monthly_variables', []).filter((m) => m.id !== existing.linkedDeductionId && m.leaveId !== lvId));
+      }
+      if (existing) {
+        recordAudit({ action: 'DELETE', schemaName: 'hr', tableName: 'leaves', entityId: lvId, oldValues: existing, reason: `حذف سجل إجازة للموظف ${existing.employeeName || ''}` });
+      }
+      return { success: true };
+    }
+
     const entityMap: Record<string, string> = {
       '/employees': 'employees',
+      '/leaves': 'leaves',
       '/positions': 'positions',
       '/departments': 'departments',
       '/cost-centers': 'cost_centers',
@@ -2580,8 +2816,6 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         break;
       }
     }
-
-    const cleanActionPath = path.split('?')[0].replace(/\/$/, '');
 
     // --- Chart of Accounts (Full Hierarchical CRUD + Move + Reclassify) ---
     if (cleanActionPath === '/accounts' && method === 'POST') {
@@ -3021,6 +3255,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
           body.insuranceSalary = body.compensation?.insuranceSalary || body.insuranceSalary || body.basicSalary || '0.00';
           body.insuranceCurrency = body.compensation?.insuranceCurrency || body.salaryCurrency || 'SAR';
           body.costProfileId = body.costProfileId || 'cp-tech';
+          body.isBillableResource = body.isBillableResource !== false;
           body.status = body.status || 'ACTIVE';
           body.hireDate = body.hireDate || new Date().toISOString().slice(0, 10);
           if (!body.code) {
@@ -3034,6 +3269,22 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
             body.costCenterId = ensureSyncedEmployeeCostCenter(body);
           } else {
             body.costCenterId = body.costCenterId || body.placement?.costCenterId;
+          }
+          const cpList = getEntityList('cost_profiles', defaultCostProfilesList);
+          const chosenCp = cpList.find((c: any) => c.id === body.costProfileId || c.code === body.costProfileId) || cpList[0];
+          if (chosenCp) {
+            body.costProfileId = chosenCp.id;
+            body.costProfileName = chosenCp.nameAr;
+            body.costProfiles = [
+              {
+                id: uid('ecp'),
+                profileId: chosenCp.id,
+                profileCode: chosenCp.code || 'STD',
+                profileName: chosenCp.nameAr || 'ملف التكلفة المعتمد',
+                effectiveFrom: body.hireDate,
+                effectiveTo: null,
+              },
+            ];
           }
           // Populate initial placement & compensation histories
           body.placements = [
@@ -3465,7 +3716,13 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
 
   // 2. Positions (الوظائف)
   if (path.includes('/positions')) {
-    return makeList(getEntityList('positions', defaultPositions));
+    const depts = getEntityList<any>('departments', defaultDepartments);
+    const deptMap = new Map(depts.map((d: any) => [d.id, d.nameAr]));
+    const posList = getEntityList<any>('positions', defaultPositions).map((p: any) => ({
+      ...p,
+      departmentName: p.departmentName || (p.departmentId ? deptMap.get(p.departmentId) || '' : ''),
+    }));
+    return makeList(posList);
   }
 
   // 3. Dynamic 3-Level Profitability Engine (Executive Intelligence & Business Process)
@@ -3509,11 +3766,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         (r.status === 'APPROVED' || r.status === 'RECORDED') &&
         (!periodFilterId || r.fiscalPeriodId === periodFilterId),
     );
-    const servicePrices = getEntityList('service_prices', []).filter(
-      (sp: any) =>
-        (!targetPeriod?.endDate || !sp.effectiveFrom || sp.effectiveFrom <= targetPeriod.endDate) &&
-        (!sp.effectiveTo || !targetPeriod?.startDate || sp.effectiveTo >= targetPeriod.startDate),
-    );
+    const servicePrices = getEntityList('service_prices', []).filter((sp: any) => isServicePriceActiveForPeriod(sp, targetPeriod));
     const overheadPolicy = getOverheadPolicy();
     const empBreakdownMap = new Map<string, ReturnType<typeof computeEmployeeCostBreakdown>>();
 
@@ -3528,22 +3781,47 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       const bd = computeEmployeeCostBreakdown(emp, targetPeriod, overheadPolicy);
       empBreakdownMap.set(emp.id, bd);
       if (emp.code) empBreakdownMap.set(emp.code, bd);
-      const directCost = bd.distributableCostBase;
-      const assetDeprCost = bd.assetDepreciationBase;
+      const myAsgs = assignments.filter((a: any) => matchesEmployee(a, emp));
+      let monthSpan = 1;
+      if (!periodFilterId) {
+        const finiteMonths = new Set<string>();
+        for (const a of myAsgs) {
+          const sD = a.startDate || a.effectiveFrom;
+          const eD = a.endDate || a.effectiveTo;
+          if (sD && eD) finiteMonths.add(String(sD).slice(0, 7));
+        }
+        if (finiteMonths.size >= 2) {
+          monthSpan = finiteMonths.size;
+        } else if (pf.from && pf.to) {
+          const m1 = String(pf.from).slice(0, 7).split('-').map(Number);
+          const m2 = String(pf.to).slice(0, 7).split('-').map(Number);
+          if (m1.length === 2 && m2.length === 2) {
+            const diffM = (m2[0] - m1[0]) * 12 + (m2[1] - m1[1]) + 1;
+            if (diffM >= 1 && diffM <= 24) monthSpan = diffM;
+          }
+        }
+      }
+      const empPeakRes = targetPeriod
+        ? computePeakAllocationOverlapPct(myAsgs, { startDate: targetPeriod.startDate, endDate: targetPeriod.endDate })
+        : computePeakAllocationOverlapPct(myAsgs, { activeOnOrAfter: '2000-01-01' });
+
+      const directCost = bd.distributableCostBase * monthSpan;
+      const assetDeprCost = bd.assetDepreciationBase * monthSpan;
       const generalVarsCost = bd.generalVariablesBase;
-      const overhead = overheadPolicy.method === 'PERCENTAGE'
-        ? Math.round(directCost * (Number(overheadPolicy.rate || 0) / 100))
+      const baseOverhead = overheadPolicy.method === 'PERCENTAGE'
+        ? Math.round(bd.distributableCostBase * (Number(overheadPolicy.rate || 0) / 100))
         : overheadPolicy.method === 'FIXED_PER_EMPLOYEE'
           ? Math.round(Number(overheadPolicy.rate || 0))
           : Math.round(prjs.length > 0 && emps.length > 0 ? (Number(overheadPolicy.rate || 0) * prjs.length) / emps.length : 0);
+      const overhead = baseOverhead * monthSpan;
       const targetMargin = Number(emp.targetMarginPct || emp.requiredMarginPct || 25);
 
-      const myAsgs = assignments.filter((a: any) => matchesEmployee(a, emp));
-      const workingDaysInMonth = 22;
-      let totalAllocPct = 0;
+      const singleMonthDays = 22;
+      const workingDaysInMonth = singleMonthDays * monthSpan;
+      let rawSumPct = 0;
       let totalAllocDays = 0;
       for (const a of myAsgs) {
-        const wDays = Math.max(1, Number(a.workingDaysInMonth || a.working_days_in_month || workingDaysInMonth));
+        const wDays = Math.max(1, Number(a.workingDaysInMonth || a.working_days_in_month || singleMonthDays));
         const isDays = String(a.allocationBasis || '').toUpperCase() === 'DAYS';
         let days = wDays;
         let pct = 100;
@@ -3556,15 +3834,20 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
             : (a.allocatedDays != null && a.allocatedDays !== '' ? Number(((Number(a.allocatedDays) / wDays) * 100).toFixed(2)) : 100);
           days = Number(((pct / 100) * wDays).toFixed(2));
         }
-        totalAllocPct += pct;
+        rawSumPct += pct;
         totalAllocDays += days;
       }
 
+      const totalAllocPct = monthSpan > 1
+        ? (workingDaysInMonth > 0 ? Number(((totalAllocDays / workingDaysInMonth) * 100).toFixed(2)) : 0)
+        : rawSumPct;
+      const effAllocForCostPct = monthSpan > 1 ? totalAllocPct : rawSumPct;
       const unutilizedPct = Math.max(0, 100 - totalAllocPct);
       const unutilizedDays = Math.max(0, Number((workingDaysInMonth - totalAllocDays).toFixed(2)));
       const unutilizedCost = Math.round(directCost * (unutilizedPct / 100));
-      const overAllocatedPct = Math.max(0, totalAllocPct - 100);
-      const overAllocatedDays = Math.max(0, Number((totalAllocDays - workingDaysInMonth).toFixed(2)));
+      const effectivePeakPct = monthSpan > 1 ? empPeakRes.peakPct : totalAllocPct;
+      const overAllocatedPct = Math.max(0, effectivePeakPct - 100);
+      const overAllocatedDays = monthSpan > 1 ? 0 : Math.max(0, Number((totalAllocDays - workingDaysInMonth).toFixed(2)));
 
       let empRev = 0;
       const empProjects: any[] = [];
@@ -3580,7 +3863,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
           project: prj,
           servicePrices,
           period: targetPeriod,
-          totalEmployeeAllocPct: totalAllocPct,
+          totalEmployeeAllocPct: effAllocForCostPct,
           overheadPolicy,
         });
         empRev += econ.revenueBase;
@@ -3687,12 +3970,15 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         potentialProfitBase,
         utilizationTier,
         directCostBase: adjDirectCost,
+        totalDirectCostBase: adjDirectCost,
         overheadBase: adjOverhead,
         overheadCostBase: adjOverhead,
+        overheadAllocatedBase: adjOverhead,
         totalCostBase: adjTotalCost,
         revenueBase: adjEmpRev,
         retroactiveRevenueBase: empRetroRev,
         grossProfitBase: empProfit,
+        netProfitBase: empProfit,
         grossMarginPct: empMarginPct,
         targetMarginPct: targetMargin,
         requiredMarginPct: targetMargin,
@@ -3700,7 +3986,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         allocatedPct: Number(totalAllocPct.toFixed(1)),
         unutilizedPct: Number(unutilizedPct.toFixed(1)),
         unutilizedCostBase: unutilizedCost,
-        isOverAllocated: totalAllocPct > 100.05,
+        isOverAllocated: effectivePeakPct > 100.05,
         overAllocatedPct: Number(overAllocatedPct.toFixed(1)),
         assetDepreciationBase: assetDeprCost,
         variablesCostBase: generalVarsCost + empProjVars,
@@ -3714,9 +4000,13 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     const empSummary = {
       employeeCount: emps.length,
       totalRevenueBase: String(sumEmpRev.toFixed(2)),
+      totalRevenue: String(sumEmpRev.toFixed(2)),
       totalCostBase: String(sumEmpCost.toFixed(2)),
+      totalCost: String(sumEmpCost.toFixed(2)),
       totalUnutilizedCostBase: String(sumUnutilizedCost.toFixed(2)),
+      totalUnutilizedCost: String(sumUnutilizedCost.toFixed(2)),
       totalProfitBase: String(sumEmpProfit.toFixed(2)),
+      totalNetProfit: String(sumEmpProfit.toFixed(2)),
       averageMarginPct: sumEmpRev > 0 ? String(((sumEmpProfit / sumEmpRev) * 100).toFixed(1)) : '0.00',
     };
 
@@ -3813,13 +4103,16 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         currencyCode: p.currencyCode || 'SAR',
         revenueBase: pRev,
         directCostBase: pDirect,
+        totalDirectCostBase: pDirect,
         employeeCostBase: pDirect - pVarsCost,
         projectVariablesBase: pVarsCost,
         retroactiveRevenueBase: pRetroRev,
         overheadBase: pOverhead,
         overheadCostBase: pOverhead,
+        overheadAllocatedBase: pOverhead,
         totalCostBase: pTotal,
         grossProfitBase: pProfit,
+        netProfitBase: pProfit,
         grossMarginPct: pMargin,
         requiredMarginPct: reqMargin,
         targetMarginPct: reqMargin,
@@ -3939,9 +4232,13 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         ...empSummary,
         employeeCount: outEmps.length,
         totalRevenueBase: fRev.toFixed(2),
+        totalRevenue: fRev.toFixed(2),
         totalCostBase: fCost.toFixed(2),
+        totalCost: fCost.toFixed(2),
         totalUnutilizedCostBase: fUnutil.toFixed(2),
+        totalUnutilizedCost: fUnutil.toFixed(2),
         totalProfitBase: fProfit.toFixed(2),
+        totalNetProfit: fProfit.toFixed(2),
         averageMarginPct: fRev > 0 ? ((fProfit / fRev) * 100).toFixed(1) : '0.0',
       };
     }
@@ -4009,7 +4306,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     const allCostCenters = getLocalCostCenters();
     const ccNameMap = new Map(allCostCenters.map((c: any) => [c.id, c.nameAr]));
     const assignments = getEntityList('assignments', []).filter((a: any) => isAssignmentActiveInPeriod(a, period));
-    const servicePrices = getEntityList('service_prices', []).filter((sp: any) => !sp.effectiveTo);
+    const servicePrices = getEntityList('service_prices', []).filter((sp: any) => isServicePriceActiveForPeriod(sp, period));
     const invoices = getEntityList('invoices', []).filter((i: any) => i.status !== 'CANCELLED' && i.invoiceType !== 'CREDIT_NOTE');
     const overheadPolicy = getOverheadPolicy();
 
@@ -4322,19 +4619,63 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         const assetCustodies = activeAssets.map((a) => ({
           id: `cst-${a.id}`,
           assetId: a.id,
-          assetCode: a.code || a.assetCode || 'AST',
-          assetNameAr: a.nameAr || a.assetNameAr || 'أصل تشغيلي',
+          assetNo: a.assetNo || a.code || 'AST',
+          assetCode: a.assetNo || a.code || 'AST',
+          assetName: a.name || a.nameAr || 'أصل تشغيلي',
+          assetNameAr: a.name || a.nameAr || 'أصل تشغيلي',
+          effectiveFrom: a.assignedDate || a.purchaseDate || singleEmp.hireDate || new Date().toISOString().slice(0, 10),
+          effectiveTo: null,
           assignedDate: a.assignedDate || a.purchaseDate || singleEmp.hireDate || new Date().toISOString().slice(0, 10),
           returnedDate: null,
           conditionOut: 'جيد جداً',
           conditionIn: null,
-          monthlyDepreciationBase: Math.round(((Number(a.costBase || a.cost || 0) - Number(a.salvageValueBase || 0)) / (Number(a.usefulLifeMonths) || 36)) * 100) / 100,
+          monthlyDepreciationBase: Math.round(((Number(a.costBase || a.cost || 0) - Number(a.residualValueBase || a.salvageValueBase || 0)) / (Number(a.usefulLifeMonths) || 36)) * 100) / 100,
         }));
         const existingCustodies = Array.isArray(singleEmp.custodies) ? singleEmp.custodies : [];
         const mergedCustodies = [
           ...assetCustodies,
           ...existingCustodies.filter((c: any) => !assetCustodies.some((ac) => ac.assetId === c.assetId || ac.assetCode === c.assetCode)),
         ];
+
+        const allCps = getEntityList<any>('cost_profiles', defaultCostProfilesList);
+        const derivedCp = allCps.find((c: any) => c.id === (singleEmp.costProfileId || 'cp-tech') || c.code === singleEmp.costProfileId) || allCps[0];
+        const resolvedCostProfiles = Array.isArray(singleEmp.costProfiles) && singleEmp.costProfiles.length > 0
+          ? singleEmp.costProfiles
+          : (derivedCp ? [{
+              id: `ecp-${singleEmp.id}`,
+              profileId: derivedCp.id,
+              profileCode: derivedCp.code || 'STD',
+              profileName: derivedCp.nameAr || 'ملف التكلفة المعتمد',
+              effectiveFrom: singleEmp.hireDate || new Date().toISOString().slice(0, 10),
+              effectiveTo: null,
+            }] : []);
+
+        const empLeaves = getEntityList<any>('leaves', []).filter((l) => l.employeeId === singleEmp.id || l.employeeCode === singleEmp.code);
+        const approvedAnnual = empLeaves.filter((l) => l.status === 'APPROVED' && l.leaveType === 'ANNUAL').reduce((s, l) => s + Number(l.daysCount || 0), 0);
+        const approvedSick = empLeaves.filter((l) => l.status === 'APPROVED' && l.leaveType === 'SICK').reduce((s, l) => s + Number(l.daysCount || 0), 0);
+        const approvedUnpaid = empLeaves.filter((l) => l.status === 'APPROVED' && l.leaveType === 'UNPAID').reduce((s, l) => s + Number(l.daysCount || 0), 0);
+        const annualQuota = Number(singleEmp.annualLeaveQuota || 21);
+
+        const empLoans = getEntityList<any>('loans', []).filter((l) => l.employeeId === singleEmp.id || l.employeeCode === singleEmp.code);
+        const empPayslips = getEntityList<any>('payroll_runs', [])
+          .filter((r) => r.status !== 'CANCELLED')
+          .map((r) => {
+            const line = (Array.isArray(r.lines) ? r.lines : []).find((ln: any) => ln.employeeId === singleEmp.id || ln.employeeCode === singleEmp.code);
+            if (!line) return null;
+            return {
+              ...line,
+              runId: r.id,
+              runNo: r.runNo,
+              periodId: r.fiscalPeriodId,
+              periodName: r.periodName,
+              runStatus: r.status,
+              paymentStatus: r.paymentStatus || 'UNPAID',
+              journalEntryId: r.journalEntryId || null,
+              journalEntryNo: r.journalEntryNo || null,
+              createdAt: r.createdAt,
+            };
+          })
+          .filter(Boolean);
 
         return {
           ...singleEmp,
@@ -4346,15 +4687,28 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
           salaryCurrency: singleEmp.salaryCurrency || 'SAR',
           insuranceSalary: singleEmp.insuranceSalary || '0.00',
           insuranceCurrency: singleEmp.insuranceCurrency || singleEmp.salaryCurrency || 'SAR',
+          isBillableResource: singleEmp.isBillableResource !== false,
           placement: defaultPlacement,
           placements: Array.isArray(singleEmp.placements) && singleEmp.placements.length > 0 ? singleEmp.placements : [defaultPlacement],
           salary: defaultCompensation,
           compensations: Array.isArray(singleEmp.compensations) && singleEmp.compensations.length > 0 ? singleEmp.compensations : [defaultCompensation],
-          costProfiles: Array.isArray(singleEmp.costProfiles) ? singleEmp.costProfiles : [],
+          costProfiles: resolvedCostProfiles,
           assignments: empAsg,
           overrides: Array.isArray(singleEmp.overrides) ? singleEmp.overrides : [],
           custodies: mergedCustodies,
           documents: Array.isArray(singleEmp.documents) ? singleEmp.documents : [],
+          leaves: empLeaves,
+          leaveBalances: {
+            annualQuota,
+            usedAnnual: approvedAnnual,
+            remainingAnnual: Math.max(0, annualQuota - approvedAnnual),
+            usedSick: approvedSick,
+            usedUnpaid: approvedUnpaid,
+            pendingCount: empLeaves.filter((l) => l.status === 'PENDING').length,
+          },
+          appraisals: Array.isArray(singleEmp.appraisals) ? singleEmp.appraisals : [],
+          loans: empLoans,
+          payslips: empPayslips,
           statusHistory: Array.isArray(singleEmp.statusHistory) && singleEmp.statusHistory.length > 0 ? singleEmp.statusHistory : [
             {
               id: `sh-${singleEmp.id || '1'}`,
@@ -4524,7 +4878,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     const clients = getEntityList<any>('clients', defaultClients);
     const allCc = getLocalCostCenters();
     const ccNameMap = new Map(allCc.map((c: any) => [c.id, c.nameAr]));
-    const servicePrices = getEntityList<any>('service_prices', []).filter((sp: any) => !sp.effectiveTo);
+    const servicePrices = getEntityList<any>('service_prices', []).filter((sp: any) => isServicePriceActiveForPeriod(sp, period));
     const overheadPolicy = getOverheadPolicy();
 
     let allocatedEmployees = 0;
@@ -4718,8 +5072,6 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     const clients = getEntityList('clients', defaultClients);
     const allCc = getLocalCostCenters();
     const ccNameMap = new Map(allCc.map((c: any) => [c.id, c.nameAr]));
-    const servicePrices = getEntityList('service_prices', []).filter((sp: any) => !sp.effectiveTo);
-    const overheadPolicy = getOverheadPolicy();
     const queryStr = path.includes('?') ? path.split('?')[1] : '';
     const params = new URLSearchParams(queryStr);
     const filterPeriodId = params.get('periodId');
@@ -4728,6 +5080,8 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     const filterEmp = params.get('employeeId');
     const filterPrj = params.get('projectId');
     const targetPeriod = filterPeriodId ? resolvePeriodByIdOrDate(filterPeriodId, null) : null;
+    const servicePrices = getEntityList('service_prices', []).filter((sp: any) => isServicePriceActiveForPeriod(sp, targetPeriod));
+    const overheadPolicy = getOverheadPolicy();
 
     if (targetPeriod) {
       rows = rows.filter((a) => isAssignmentActiveInPeriod(a, targetPeriod));
@@ -4857,7 +5211,103 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
   }
 
   if (path.includes('/work-calendars')) {
-    return makeList(getEntityList('work_calendars', []));
+    const defaultCalendars = [
+      {
+        id: 'cal-std',
+        code: 'CAL-STD',
+        nameAr: 'التقويم القياسي السعودي (22 يوم / 8 ساعات)',
+        dailyWorkingHours: 8,
+        monthlyWorkingDays: 22,
+        annualWorkingDays: 240,
+        weekendDays: ['الجمعة', 'السبت'],
+        isDefault: true,
+        isActive: true,
+      },
+    ];
+    return makeList(getEntityList('work_calendars', defaultCalendars));
+  }
+
+  if (path.includes('/leaves/balances')) {
+    const emps = getEntityList<any>('employees', []);
+    const leaves = getEntityList<any>('leaves', []);
+    const rows = emps.map((emp) => {
+      const myLvs = leaves.filter((l) => l.employeeId === emp.id || l.employeeCode === emp.code);
+      const quota = Number(emp.annualLeaveQuota || 21);
+      const usedAnnual = myLvs.filter((l) => l.status === 'APPROVED' && l.leaveType === 'ANNUAL').reduce((s, l) => s + Number(l.daysCount || 0), 0);
+      const usedSick = myLvs.filter((l) => l.status === 'APPROVED' && l.leaveType === 'SICK').reduce((s, l) => s + Number(l.daysCount || 0), 0);
+      const usedUnpaid = myLvs.filter((l) => l.status === 'APPROVED' && l.leaveType === 'UNPAID').reduce((s, l) => s + Number(l.daysCount || 0), 0);
+      const pendingCount = myLvs.filter((l) => l.status === 'PENDING').length;
+      return {
+        employeeId: emp.id,
+        employeeCode: emp.code || '',
+        employeeName: emp.fullNameAr || 'موظف',
+        departmentName: emp.departmentName || '',
+        annualQuota: quota,
+        usedAnnual,
+        remainingAnnual: Math.max(0, quota - usedAnnual),
+        usedSick,
+        usedUnpaid,
+        pendingCount,
+      };
+    });
+    return makeList(rows);
+  }
+
+  if (path.includes('/leaves')) {
+    const q = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
+    const eId = q.get('employeeId');
+    const st = q.get('status');
+    const lType = q.get('leaveType');
+    let list = getEntityList<any>('leaves', []);
+    if (eId) list = list.filter((l) => l.employeeId === eId || l.employeeCode === eId);
+    if (st) list = list.filter((l) => l.status === st);
+    if (lType) list = list.filter((l) => l.leaveType === lType);
+    list.sort((a, b) => String(b.startDate || '').localeCompare(String(a.startDate || '')));
+    return makeList(list);
+  }
+
+  if (path.includes('/hr/alerts')) {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const in60Days = new Date(Date.now() + 60 * 86_400_000).toISOString().slice(0, 10);
+    const emps = getEntityList<any>('employees', []);
+    const allAsg = getEntityList<any>('assignments', []);
+    const leaves = getEntityList<any>('leaves', []);
+    const mvs = getEntityList<any>('monthly_variables', []);
+    const alerts: Array<{ id: string; severity: 'HIGH' | 'MEDIUM' | 'INFO'; kind: string; title: string; detail: string; link: string; employeeId?: string }> = [];
+
+    for (const emp of emps.filter((e) => e.status === 'ACTIVE')) {
+      const empAsgs = allAsg.filter((a) => matchesEmployee(a, emp) && isAssignmentActiveInPeriod(a));
+      const peak = computePeakAllocationOverlapPct(empAsgs, { activeOnOrAfter: todayIso });
+      if (empAsgs.length === 0) {
+        alerts.push({ id: `al-bench-${emp.id}`, severity: 'INFO', kind: 'BENCH', title: `${emp.fullNameAr} غير مخصص لمشروع (Bench)`, detail: 'الكادر نشط بنسبة استغلال 0% وتكلفته غير مستردة من المشاريع حالياً.', link: `/hr/employees/${emp.id}`, employeeId: emp.id });
+      } else if (peak.isOverAllocated) {
+        alerts.push({ id: `al-over-${emp.id}`, severity: 'HIGH', kind: 'OVER_ALLOCATED', title: `تجاوز طاقة الموظف ${emp.fullNameAr} (${peak.peakPct}%)`, detail: 'إجمالي نسب التخصيص المتزامنة يتعدى 100% — يرجى موازنة التوزيع.', link: '/prj/assignments', employeeId: emp.id });
+      }
+      if (emp.contractEndDate && emp.contractEndDate <= in60Days && emp.contractEndDate >= todayIso) {
+        alerts.push({ id: `al-ctr-${emp.id}`, severity: 'HIGH', kind: 'CONTRACT_EXPIRY', title: `قرب انتهاء عقد ${emp.fullNameAr}`, detail: `ينتهي العقد بتاريخ ${emp.contractEndDate}`, link: `/hr/employees/${emp.id}`, employeeId: emp.id });
+      }
+      if (emp.iqamaExpiryDate && emp.iqamaExpiryDate <= in60Days) {
+        alerts.push({ id: `al-iq-${emp.id}`, severity: 'HIGH', kind: 'IQAMA_EXPIRY', title: `تحديث الإقامة / الهوية: ${emp.fullNameAr}`, detail: `تاريخ الانتهاء المسجل: ${emp.iqamaExpiryDate}`, link: `/hr/employees/${emp.id}`, employeeId: emp.id });
+      }
+      if (emp.probationEndDate && emp.probationEndDate <= in60Days && emp.probationEndDate >= todayIso) {
+        alerts.push({ id: `al-prob-${emp.id}`, severity: 'MEDIUM', kind: 'PROBATION_END', title: `قرب انتهاء فترة التجربة: ${emp.fullNameAr}`, detail: `نهاية فترة التجربة ${emp.probationEndDate}`, link: `/hr/employees/${emp.id}`, employeeId: emp.id });
+      }
+    }
+    const pendingLeavesCount = leaves.filter((l) => l.status === 'PENDING').length;
+    if (pendingLeavesCount > 0) {
+      alerts.push({ id: 'al-lv-pend', severity: 'MEDIUM', kind: 'PENDING_LEAVES', title: `${pendingLeavesCount} طلب إجازة بانتظار الاعتماد`, detail: 'مراجعة الطلبات قبل إغلاق مسيّر الرواتب.', link: '/hr/leaves' });
+    }
+    const draftVarsCount = mvs.filter((m) => m.status === 'DRAFT').length;
+    if (draftVarsCount > 0) {
+      alerts.push({ id: 'al-mv-draft', severity: 'MEDIUM', kind: 'DRAFT_VARIABLES', title: `${draftVarsCount} متغير شهري مسودة غير معتمد`, detail: 'لن يدخل في مسيّر الرواتب والربحية قبل الاعتماد.', link: '/pay/variables' });
+    }
+    return {
+      totalAlerts: alerts.length,
+      highCount: alerts.filter((a) => a.severity === 'HIGH').length,
+      pendingLeavesCount,
+      draftVarsCount,
+      items: alerts,
+    };
   }
 
   if (path.includes('/tax-codes') || path.includes('/taxes')) {
@@ -5206,6 +5656,8 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       const p = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
       const period = resolvePeriodByIdOrDate(p.get('periodId'), null);
       const emps = getEntityList<any>('employees', []).filter((e) => e.status === 'ACTIVE');
+      const depts = getEntityList<any>('departments', defaultDepartments);
+      const deptMap = new Map(depts.map((d: any) => [d.id, d.nameAr]));
       const monthlyVars = getEntityList<any>('monthly_variables', []).filter(
         (v) => v.status === 'APPROVED' && (!period || !v.fiscalPeriodId || v.fiscalPeriodId === period.id),
       );
@@ -5268,6 +5720,10 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
           employeeId: emp.id,
           employeeCode: emp.code,
           employeeName: emp.fullNameAr || emp.nameAr || 'موظف',
+          departmentId: emp.departmentId || emp.placement?.departmentId || null,
+          departmentName: emp.departmentName || (emp.departmentId ? deptMap.get(emp.departmentId) || '' : '') || 'تقنية المعلومات',
+          positionTitle: emp.positionTitle || '',
+          bankName: emp.bankName || '',
           contractCurrency: contractCur,
           payoutCurrency: payoutCur,
           payoutExchangeRate: payoutExRate.toFixed(4),
@@ -5351,30 +5807,48 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
   }
 
   if (path.includes('/eosb')) {
+    const q = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
+    const reqEmpId = q.get('employeeId') || body?.employeeId;
+    const reqTermDate = (q.get('terminationDate') || body?.terminationDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    const reqTermType = q.get('terminationType') || body?.terminationType || 'EMPLOYER_TERMINATION';
     const emps = getEntityList<any>('employees', []);
-    const emp = emps.find((e: any) => e.id === body?.employeeId) || emps[0];
-    const salary = Number(emp?.basicSalary || emp?.basic_salary || 0);
-    const years = 3;
-    const halfMonth = salary / 2;
-    const gross = halfMonth * years;
-    const pct = body?.terminationType === 'RESIGNATION' ? 33.333 : 100;
-    const net = (gross * pct) / 100;
+    const emp = emps.find((e: any) => e.id === reqEmpId || e.code === reqEmpId) || emps[0];
+    const hireDateStr = String(emp?.hireDate || emp?.hire_date || '2023-01-01').slice(0, 10);
+    const hireMs = Date.parse(`${hireDateStr}T00:00:00Z`);
+    const termMs = Date.parse(`${reqTermDate}T00:00:00Z`);
+    const totalServiceDays = Number.isFinite(hireMs) && Number.isFinite(termMs)
+      ? Math.max(0, Math.round((termMs - hireMs) / 86_400_000))
+      : 0;
+    const years = Math.round((totalServiceDays / 365.25) * 100) / 100;
+    const salRaw = Number(emp?.basicSalary || emp?.basic_salary || 0);
+    const salary = convertToBase(salRaw, emp?.salaryCurrency || 'SAR', reqTermDate).amountBase;
+    const first5Years = Math.min(years, 5);
+    const after5Years = Math.max(0, years - 5);
+    const baseFirst5 = Math.round((salary / 2) * first5Years * 100) / 100;
+    const baseAfter5 = Math.round(salary * after5Years * 100) / 100;
+    const gross = Math.round((baseFirst5 + baseAfter5) * 100) / 100;
+    let pct = 100;
+    if (reqTermType === 'RESIGNATION') {
+      pct = years < 2 ? 0 : years < 5 ? 33.333 : years < 10 ? 66.667 : 100;
+    }
+    const net = Math.round(((gross * pct) / 100) * 100) / 100;
     return {
-      employeeId: emp?.id || '',
+      employeeId: emp?.id || reqEmpId || '',
       employeeCode: emp?.code || '',
       employeeNameAr: emp?.fullNameAr || emp?.nameAr || 'موظف',
-      hireDate: emp?.hireDate || '2023-01-01',
-      terminationDate: body?.terminationDate || new Date().toISOString().slice(0, 10),
-      totalServiceDays: years * 365,
+      hireDate: hireDateStr,
+      terminationDate: reqTermDate,
+      terminationType: reqTermType,
+      totalServiceDays,
       totalServiceYears: years,
       monthlySalary: salary.toFixed(2),
-      baseAmountFirst5Years: gross.toFixed(2),
-      baseAmountAfter5Years: '0.00',
+      baseAmountFirst5Years: baseFirst5.toFixed(2),
+      baseAmountAfter5Years: baseAfter5.toFixed(2),
       grossAmount: gross.toFixed(2),
-      entitlementPct: pct,
+      entitlementPct: Number(pct.toFixed(2)),
       netEosbDue: net.toFixed(2),
-      saudiLaborArticle: body?.terminationType === 'RESIGNATION' ? 'المادة 85 من نظام العمل السعودي' : 'المادة 84 من نظام العمل السعودي',
-      calculationBreakdownAr: 'محسوبة بدقة وفقاً لنظام العمل السعودي.',
+      saudiLaborArticle: reqTermType === 'RESIGNATION' ? 'المادة 85 من نظام العمل السعودي' : 'المادة 84 من نظام العمل السعودي',
+      calculationBreakdownAr: `نصف شهر عن أول 5 سنوات (${first5Years.toFixed(2)} سنة = ${baseFirst5.toFixed(2)}) + شهر كامل لما بعدها (${after5Years.toFixed(2)} سنة = ${baseAfter5.toFixed(2)}) × استحقاق ${pct.toFixed(1)}%.`,
     };
   }
 
@@ -5385,13 +5859,23 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
 
   if (path.includes('/assets')) {
     const cleanA = path.split('?')[0].replace(/\/$/, '');
-    const assets = getEntityList('assets', []);
+    const assets = getEntityList('assets', []).map((a: any) => ({
+      ...a,
+      exchangeRate: a.exchangeRate || '1.0000',
+    }));
     const singleAst: any = assets.find((a: any) => cleanA.endsWith(`/${a.id}`));
     if (singleAst) {
+      const custs = (Array.isArray(singleAst.custodies) ? singleAst.custodies : []).map((c: any) => ({
+        ...c,
+        effectiveFrom: c.effectiveFrom || c.assignedDate || singleAst.purchaseDate,
+        effectiveTo: c.effectiveTo ?? c.returnedDate ?? null,
+      }));
+      const sched = buildAssetDepreciationSchedule(singleAst);
       return {
         ...singleAst,
-        custodies: Array.isArray(singleAst.custodies) ? singleAst.custodies : [],
-        schedule: Array.isArray(singleAst.schedule) ? singleAst.schedule : [],
+        exchangeRate: singleAst.exchangeRate || '1.0000',
+        custodies: custs,
+        schedule: sched,
       };
     }
     return makeList(assets);
@@ -5437,12 +5921,31 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
 
   if (path.includes('/cost-profiles')) {
     const cleanP = path.split('?')[0].replace(/\/$/, '');
-    const profiles = getEntityList('cost_profiles', defaultCostProfilesList);
+    const comps = getEntityList<any>('cost_components', defaultCostComponentsList);
+    const compMap = new Map(comps.map((c: any) => [c.id, c]));
+    const compByCode = new Map(comps.map((c: any) => [c.code, c]));
+    const activeEmps = getEntityList<any>('employees', []).filter((e) => e.status === 'ACTIVE');
+    const countProfileEmps = (p: any) => activeEmps.filter((e) => {
+      const curId = e.costProfiles?.find?.((cp: any) => !cp.effectiveTo)?.profileId || e.costProfileId || 'cp-tech';
+      return curId === p.id || curId === p.code;
+    }).length;
+    const enrichLine = (l: any) => {
+      const cmp = compMap.get(l.componentId) || compByCode.get(l.componentCode);
+      return {
+        ...l,
+        componentCode: l.componentCode || cmp?.code || '',
+        componentName: l.componentName || cmp?.nameAr || 'مكون تكلفة',
+        nature: l.nature || cmp?.nature || 'EMPLOYER_CONTRIB',
+        calcMethod: l.calcMethod || cmp?.calcMethod || cmp?.defaultMethod || 'FIXED',
+      };
+    };
+    const profiles = getEntityList('cost_profiles', defaultCostProfilesList).map((p: any) => {
+      const rawLines = Array.isArray(p.lines) ? p.lines : (Array.isArray(p.components) ? p.components : []);
+      const lines = rawLines.map(enrichLine);
+      return { ...p, lines, components: lines, activeEmployees: countProfileEmps(p) };
+    });
     const singleCp: any = profiles.find((p: any) => cleanP.endsWith(`/${p.id}`) || cleanP.endsWith(`/${p.code}`));
-    if (singleCp) {
-      const lines = Array.isArray(singleCp.lines) ? singleCp.lines : (Array.isArray(singleCp.components) ? singleCp.components : []);
-      return { ...singleCp, lines, components: lines };
-    }
+    if (singleCp) return singleCp;
     return makeList(profiles);
   }
 
@@ -5529,7 +6032,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       const q = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
       const period = resolvePeriodByIdOrDate(q.get('periodId'), null);
       const asgs = getEntityList('assignments', []).filter((a: any) => isAssignmentActiveInPeriod(a, period));
-      const servicePrices = getEntityList('service_prices', []).filter((sp: any) => !sp.effectiveTo);
+      const servicePrices = getEntityList('service_prices', []).filter((sp: any) => isServicePriceActiveForPeriod(sp, period));
       const emps = getEntityList('employees', []);
       const prjs = getEntityList('projects', []);
       const existing = runs.find((r) => r.fiscalPeriodId === period?.id && r.status === 'POSTED');

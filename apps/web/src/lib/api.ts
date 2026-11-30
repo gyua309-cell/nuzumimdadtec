@@ -75,17 +75,17 @@ export function getApiBaseUrl(): string {
     const custom = localStorage.getItem('idham.api_url');
     if (custom) return custom.replace(/\/$/, '') + '/api/v1';
   }
-  const envUrl = (import.meta.env.VITE_API_URL as string) || '';
+  const envUrl = ((import.meta as any).env?.VITE_API_URL as string) || '';
   if (envUrl) return envUrl.replace(/\/$/, '') + '/api/v1';
   return '/api/v1';
 }
 
 export function isDemoFallbackEnabled(): boolean {
-  const flag = String(import.meta.env.VITE_ENABLE_DEMO_FALLBACK ?? '').trim().toLowerCase();
+  const flag = String((import.meta as any).env?.VITE_ENABLE_DEMO_FALLBACK ?? '').trim().toLowerCase();
   if (flag === 'false' || flag === '0') return false;
   if (flag === 'true' || flag === '1') return true;
   // When VITE_API_URL is configured (live backend) and no explicit opt-in is set, disable offline demo fallback.
-  const envUrl = String(import.meta.env.VITE_API_URL ?? '').trim();
+  const envUrl = String((import.meta as any).env?.VITE_API_URL ?? '').trim();
   if (envUrl) return false;
   if (typeof window !== 'undefined' && localStorage.getItem('idham.api_url')) return false;
   return true;
@@ -110,7 +110,7 @@ export function setCustomApiUrl(url: string | null): void {
 
 export function getCustomApiUrl(): string {
   if (typeof window === 'undefined') return '';
-  return localStorage.getItem('idham.api_url') || (import.meta.env.VITE_API_URL as string) || '';
+  return localStorage.getItem('idham.api_url') || ((import.meta as any).env?.VITE_API_URL as string) || '';
 }
 
 let refreshing: Promise<boolean> | null = null;

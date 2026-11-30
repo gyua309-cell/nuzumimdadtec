@@ -11,7 +11,7 @@ import { ExportMenu } from '../components/ExportMenu';
 import { FormModal, PeriodSelect, REF } from '../components/forms';
 import { SearchableSelect } from '../components/SearchableSelect';
 import { JournalLinkBadge } from '../components/JournalPreviewPill';
-import { ActionButton, ActionGroup, AddButton, Badge, EmptyState, ErrorState, Field, FormSection, Loading, Modal, PageHeader, Pager, ReasonDialog, Stat, useToast } from '../components/ui';
+import { ActionButton, ActionGroup, AddButton, Badge, ConfirmDialog, EmptyState, ErrorState, Field, FormSection, Loading, Modal, PageHeader, Pager, ReasonDialog, Stat, useToast } from '../components/ui';
 
 const CALC_METHOD: Record<string, string> = {
   FIXED: 'مبلغ ثابت',
@@ -42,6 +42,7 @@ const INST_STATUS: Record<string, { label: string; color?: string }> = {
 };
 const RUN_STATUS: Record<string, { label: string; color?: string }> = {
   DRAFT: { label: 'مسودة', color: 'slate' },
+  APPROVED: { label: 'معتمد (بانتظار الترحيل)', color: 'blue' },
   PROCESSING: { label: 'قيد المعالجة', color: 'blue' },
   POSTED: { label: 'مرحّل', color: 'green' },
   CANCELLED: { label: 'ملغى', color: 'red' },
@@ -466,7 +467,25 @@ function MonthlyVariableModal({
 
   const empRows: any[] = asList(employees.data);
   const selectedEmp = empRows.find((e) => e.id === employeeId);
-  const baseSalary = Number(empDetail.data?.currentBaseSalary ?? empDetail.data?.compensation?.baseSalary ?? selectedEmp?.currentBaseSalary ?? selectedEmp?.baseSalary ?? 0);
+  const baseSalary = Number(
+    empDetail.data?.currentBaseSalary ??
+      empDetail.data?.basicSalary ??
+      empDetail.data?.salary?.basicSalary ??
+      empDetail.data?.compensation?.baseSalary ??
+      selectedEmp?.currentBaseSalary ??
+      selectedEmp?.basicSalary ??
+      selectedEmp?.baseSalary ??
+      0,
+  );
+
+  useEffect(() => {
+    if (!open || editing || !employeeId || !variableTypeId || baseSalary <= 0) return;
+    if (calcMethod === 'HOURS_RATE') {
+      setRate((baseSalary / 240).toFixed(2));
+    } else if (calcMethod === 'DAYS_RATE') {
+      setRate((baseSalary / 30).toFixed(2));
+    }
+  }, [open, editing, employeeId, variableTypeId, baseSalary, calcMethod]);
 
   // Determine active exchange rate to SAR base
   const fxRate = useMemo(() => {
@@ -496,7 +515,7 @@ function MonthlyVariableModal({
   }
   const computedBase = Math.round(rawComputed * fxRate * 100) / 100;
 
-  const activeAllocs = asList(empAssignments.data).filter((a: any) => a.status === 'ACTIVE');
+  const activeAllocs = asList(empAssignments.data).filter((a: any) => !a.endDate || a.status === 'ACTIVE');
 
   const handleSave = async (andApprove = false) => {
     if (busy) return;
@@ -801,6 +820,9 @@ export function LoansPage() {
   const [postponeId, setPostponeId] = useState<string | null>(null);
   const [postponePeriodId, setPostponePeriodId] = useState('');
   const [postponeReason, setPostponeReason] = useState('');
+  const [cancelLoanId, setCancelLoanId] = useState<string | null>(null);
+  const [delLoanTarget, setDelLoanTarget] = useState<any | null>(null);
+  const [delLoanBusy, setDelLoanBusy] = useState(false);
 
   useEffect(() => { const t = setTimeout(() => { setSearch(q); setPage(1); }, 300); return () => clearTimeout(t); }, [q]);
 
@@ -1063,17 +1085,7 @@ export function LoansPage() {
                               <ActionButton
                                 variant="delete"
                                 title="حذف السلفة"
-                                onClick={async () => {
-                                  if (confirm(`حذف سلفة ${l.loanNo}؟`)) {
-                                    try {
-                                      await api.del(`/loans/${l.id}`);
-                                      qc.invalidateQueries({ queryKey: ['/loans'] });
-                                      toast.success('تم حذف السلفة');
-                                    } catch (err) {
-                                      toast.error(err);
-                                    }
-                                  }
-                                }}
+                                onClick={() => setDelLoanTarget(l)}
                               />
                             )}
                           </ActionGroup>
@@ -1188,18 +1200,7 @@ export function LoansPage() {
                 {detail.data?.status === 'ACTIVE' && (
                   <button
                     className="btn-ghost text-rose-600 text-xs px-2 py-1 font-bold hover:bg-rose-50"
-                    onClick={async () => {
-                      const r = prompt('سبب إلغاء القرض:');
-                      if (!r) return;
-                      try {
-                        await api.post(`/loans/${selected.id}/cancel`, { reason: r });
-                        qc.invalidateQueries({ queryKey: ['/loans'] });
-                        qc.invalidateQueries({ queryKey: ['loan', selected.id] });
-                        toast.success('تم إلغاء القرض بنجاح');
-                      } catch (e) {
-                        toast.error(e);
-                      }
-                    }}
+                    onClick={() => setCancelLoanId(selected.id)}
                   >
                     إلغاء القرض
                   </button>
@@ -1349,6 +1350,48 @@ export function LoansPage() {
           </Field>
         </div>
       </Modal>
+
+      <ReasonDialog
+        open={!!cancelLoanId}
+        danger
+        title="إلغاء قرض / سلفة موظف"
+        confirmText="تأكيد الإلغاء وعكس المتبقي"
+        extra={<p className="mb-3 text-xs text-slate-500">سيتم إلغاء الأقساط المستقبلية وتوليد قيد تسوية عكسي للأقساط المعلقة.</p>}
+        onClose={() => setCancelLoanId(null)}
+        onConfirm={async (reason) => {
+          if (!cancelLoanId) return;
+          try {
+            await api.post(`/loans/${cancelLoanId}/cancel`, { reason });
+            qc.invalidateQueries({ queryKey: ['/loans'] });
+            qc.invalidateQueries({ queryKey: ['loan', cancelLoanId] });
+            setCancelLoanId(null);
+            toast.success('تم إلغاء القرض بنجاح');
+          } catch (e) {
+            toast.error(e);
+          }
+        }}
+      />
+      <ConfirmDialog
+        open={!!delLoanTarget}
+        title="حذف مسودة سلفة"
+        message={delLoanTarget ? `هل أنت متأكد من حذف سلفة ${delLoanTarget.loanNo}؟` : ''}
+        busy={delLoanBusy}
+        onClose={() => setDelLoanTarget(null)}
+        onConfirm={async () => {
+          if (!delLoanTarget) return;
+          setDelLoanBusy(true);
+          try {
+            await api.del(`/loans/${delLoanTarget.id}`);
+            qc.invalidateQueries({ queryKey: ['/loans'] });
+            setDelLoanTarget(null);
+            toast.success('تم حذف السلفة');
+          } catch (err) {
+            toast.error(err);
+          } finally {
+            setDelLoanBusy(false);
+          }
+        }}
+      />
     </div>
   );
 }
@@ -1409,20 +1452,72 @@ export function PayrollRunsPage() {
   const [periodId, setPeriodId] = useState('');
   const [cancelId, setCancelId] = useState<string | null>(null);
   const [viewId, setViewId] = useState<string | null>(null);
+  const [confirmRunMode, setConfirmRunMode] = useState<'DRAFT' | 'POSTED' | null>(null);
+  const [runBusy, setRunBusy] = useState(false);
 
   const preview = useQuery({ queryKey: ['payroll-preview', periodId], queryFn: () => api.get<any>('/payroll-runs/preview', periodId ? { periodId } : {}) });
   const runs = useQuery({ queryKey: ['/payroll-runs'], queryFn: () => api.get<Page<any>>('/payroll-runs', { pageSize: 50 }) });
   const detail = useQuery({ queryKey: ['payroll-run', viewId], enabled: !!viewId, queryFn: () => api.get<any>(`/payroll-runs/${viewId}`) });
 
-  const doRun = async () => {
-    if (!confirm('تنفيذ مسيّر رواتب هذه الفترة؟ لا يمكن التراجع إلا بالإلغاء وعكس القيد.')) return;
+  const executeRun = async (saveAsDraft: boolean) => {
+    setRunBusy(true);
     try {
-      const r: any = await api.post('/payroll-runs', { periodId });
-      toast.success('تم ترحيل مسيّر الرواتب');
+      const r: any = await api.post('/payroll-runs', { periodId, saveAsDraft });
+      toast.success(saveAsDraft ? 'تم حفظ مسودة مسيّر الرواتب للمراجعة والاعتماد' : 'تم ترحيل مسيّر الرواتب وتوليد القيد المحاسبي');
+      setConfirmRunMode(null);
       qc.invalidateQueries();
       setViewId(r.id);
-    } catch (e) { toast.error(e); }
+    } catch (e) {
+      toast.error(e);
+    } finally {
+      setRunBusy(false);
+    }
   };
+
+  const buildEmployeePayslipDoc = (runObj: any, l: any): RoyalDetailDocumentOptions => ({
+    title: `قسيمة راتب شهرية (Payslip) — ${l.employeeName}`,
+    subtitle: `كشف استحقاقات واستقطاعات الموظف عن فترة ${runObj.periodName} (مسيّر #${runObj.runNo})`,
+    filename: `payslip-${l.employeeCode || l.employeeId}-${runObj.runNo}`,
+    docNo: `${runObj.runNo}-${l.employeeCode || 'EMP'}`,
+    docDate: today(),
+    periodLabel: runObj.periodName,
+    statusLabel: RUN_STATUS[runObj.status]?.label ?? runObj.status,
+    statusTone: runObj.status === 'POSTED' ? 'green' : runObj.status === 'CANCELLED' ? 'red' : 'amber',
+    kpis: [
+      { label: 'إجمالي الاستحقاق (Gross)', value: `${money(l.grossBase)} SAR`, tone: 'indigo' },
+      { label: 'إجمالي الاستقطاعات', value: `${money(Number(l.deductionsBase || 0) + Number(l.loanDeductionsBase || 0))} SAR`, tone: 'amber' },
+      { label: 'صافي الراتب المستحق', value: `${money(l.netPayableBase)} SAR`, tone: 'emerald' },
+    ],
+    metaFields: [
+      { label: 'اسم الموظف', value: l.employeeName },
+      { label: 'الرقم الوظيفي', value: l.employeeCode || '—' },
+      { label: 'الإدارة / القسم', value: l.departmentName || '—' },
+      { label: 'عملة الصرف البنكي', value: `${l.payoutCurrency || 'SAR'} (${money(l.payoutAmount || l.netPayableBase)})` },
+      { label: 'الحساب البنكي / IBAN', value: l.iban || '—' },
+      { label: 'مرجع القيد المحاسبي', value: runObj.journalEntryNo || 'مسودة غير مرحّلة' },
+    ],
+    sections: [
+      {
+        title: 'تفصيل بنود الراتب والاستحقاقات والاستقطاعات',
+        columns: [
+          { key: 'item', header: 'البند', width: 40 },
+          { key: 'kind', header: 'النوع', width: 20 },
+          { key: 'amount', header: 'المبلغ (SAR)', width: 25, type: 'currency' },
+        ],
+        data: [
+          { item: 'الراتب الأساسي', kind: 'استحقاق', amount: Number(l.salaryBase || 0) },
+          { item: 'المكافآت والحوافز', kind: 'استحقاق', amount: Number(l.bonusesBase || 0) },
+          { item: 'ساعات العمل الإضافي', kind: 'استحقاق', amount: Number(l.overtimeBase || 0) },
+          { item: 'البدلات', kind: 'استحقاق', amount: Number(l.allowancesBase || 0) },
+          { item: 'خصومات الغياب والجزاءات', kind: 'استقطاع', amount: Number(l.deductionsBase || 0) },
+          { item: 'أقساط القروض والسلف الشهرية', kind: 'استقطاع', amount: Number(l.loanDeductionsBase || 0) },
+          { item: 'صافي الراتب المحوّل للبنك', kind: 'الصافي', amount: Number(l.netPayableBase || 0) },
+        ],
+      },
+    ],
+    totalAmountForTafqeet: Number(l.netPayableBase || 0),
+    signatureLabels: ['إدارة الموارد البشرية', 'المدير المالي', 'توقيع الموظف'],
+  });
 
   const runList = useMemo(
     () => (Array.isArray(runs.data) ? runs.data : (runs.data?.data ?? [])),
@@ -1487,8 +1582,22 @@ export function PayrollRunsPage() {
       <div className="card p-4 space-y-4">
         <div className="flex flex-wrap items-end gap-3">
           <Field label="الفترة المالية"><PeriodSelect value={periodId} onChange={setPeriodId} /></Field>
-          <button className="btn-primary" disabled={!preview.data || !!preview.data.existingRunId || preview.data.employeeCount === 0}
-            onClick={doRun}><Play className="size-4" /> تشغيل مسيّر الرواتب</button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={!preview.data || !!preview.data.existingRunId || preview.data.employeeCount === 0 || runBusy}
+            onClick={() => setConfirmRunMode('DRAFT')}
+          >
+            <Clock className="size-4" /> حفظ كمسودة للمراجعة
+          </button>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={!preview.data || !!preview.data.existingRunId || preview.data.employeeCount === 0 || runBusy}
+            onClick={() => setConfirmRunMode('POSTED')}
+          >
+            <Play className="size-4" /> تشغيل وترحيل مسيّر الرواتب
+          </button>
         </div>
         {preview.isLoading && <Loading />}
         {preview.data && (
@@ -1573,6 +1682,38 @@ export function PayrollRunsPage() {
                   </td>
                   <td>
                     <div className="flex gap-1.5 justify-end items-center">
+                      {r.status === 'DRAFT' && (
+                        <button
+                          type="button"
+                          className="btn-secondary h-7 px-2.5 text-[11px] gap-1 border-blue-500/40 text-blue-700 hover:bg-blue-50 dark:text-blue-300"
+                          onClick={async () => {
+                            try {
+                              await api.post(`/payroll-runs/${r.id}/approve`, {});
+                              qc.invalidateQueries({ queryKey: ['/payroll-runs'] });
+                              toast.success(`تم اعتماد مسودة المسيّر (${r.runNo}) — جاهز للترحيل`);
+                            } catch (e) { toast.error(e); }
+                          }}
+                        >
+                          <CheckCircle2 className="size-3.5 text-blue-600" />
+                          <span>اعتماد</span>
+                        </button>
+                      )}
+                      {(r.status === 'DRAFT' || r.status === 'APPROVED') && (
+                        <button
+                          type="button"
+                          className="btn-primary h-7 px-2.5 text-[11px] gap-1"
+                          onClick={async () => {
+                            try {
+                              const postedRun: any = await api.post(`/payroll-runs/${r.id}/post`, {});
+                              qc.invalidateQueries();
+                              toast.success(`تم ترحيل مسيّر الرواتب (${postedRun?.runNo || r.runNo}) وتوليد القيد المحاسبي`);
+                            } catch (e) { toast.error(e); }
+                          }}
+                        >
+                          <Play className="size-3.5" />
+                          <span>ترحيل</span>
+                        </button>
+                      )}
                       {r.status === 'POSTED' && r.paymentStatus !== 'PAID' && (
                         <button
                           type="button"
@@ -1695,11 +1836,11 @@ export function PayrollRunsPage() {
           </div>
           <div className="overflow-x-auto">
             <table className="table">
-              <thead><tr><th>الموظف</th><th>الراتب</th><th>مكافآت</th><th>إضافي</th><th>بدلات</th><th>خصومات</th><th>أقساط</th><th>الإجمالي</th><th>الصافي</th></tr></thead>
+              <thead><tr><th>الموظف</th><th>الراتب</th><th>مكافآت</th><th>إضافي</th><th>بدلات</th><th>خصومات</th><th>أقساط</th><th>الإجمالي</th><th>الصافي</th><th className="w-24 text-end">قسيمة راتب</th></tr></thead>
               <tbody>
                 {detail.data.lines?.map((l: any) => (
                   <tr key={l.id}>
-                    <td><Link to={`/hr/employees/${l.employeeId}`} className="text-brand-600 hover:underline">{l.employeeName}</Link></td>
+                    <td><Link to={`/hr/employees/${l.employeeId}`} className="text-brand-600 hover:underline font-medium">{l.employeeName}</Link></td>
                     <td className="num">{money(l.salaryBase)}</td>
                     <td className="num">{money(l.bonusesBase)}</td>
                     <td className="num">{money(l.overtimeBase)}</td>
@@ -1708,6 +1849,16 @@ export function PayrollRunsPage() {
                     <td className="num text-rose-600">{money(l.loanDeductionsBase)}</td>
                     <td className="num font-medium">{money(l.grossBase)}</td>
                     <td className="num font-bold text-brand-600">{money(l.netPayableBase)}</td>
+                    <td className="text-end">
+                      <button
+                        type="button"
+                        className="btn-ghost h-7 px-2 text-xs text-rose-600 hover:bg-rose-50 inline-flex items-center gap-1"
+                        title="طباعة وتصدير قسيمة راتب الموظف PDF"
+                        onClick={() => void ExportEngine.exportDetailPdf(buildEmployeePayslipDoc(detail.data, l))}
+                      >
+                        <FileText className="size-3.5" /> قسيمة PDF
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -1715,6 +1866,20 @@ export function PayrollRunsPage() {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={!!confirmRunMode}
+        title={confirmRunMode === 'DRAFT' ? 'حفظ مسودة مسيّر الرواتب' : 'ترحيل مسيّر الرواتب وتوليد القيد'}
+        message={
+          confirmRunMode === 'DRAFT'
+            ? `سيتم حفظ مسودة مسيّر الرواتب (${preview.data?.employeeCount ?? 0} موظف — صافي ${money(preview.data?.netPayableBase ?? 0)} SAR) للمراجعة قبل الترحيل المحاسبي.`
+            : `هل تريد تنفيذ وترحيل مسيّر الرواتب لهذه الفترة؟ سيتم توليد القيد المزدوج واستقطاع أقساط السلف المستحقة.`
+        }
+        confirmText={confirmRunMode === 'DRAFT' ? 'حفظ المسودة' : 'اعتماد وترحيل المسيّر'}
+        danger={false}
+        busy={runBusy}
+        onClose={() => setConfirmRunMode(null)}
+        onConfirm={() => { if (confirmRunMode) void executeRun(confirmRunMode === 'DRAFT'); }}
+      />
       <ReasonDialog open={!!cancelId} danger title="إلغاء مسيّر الرواتب" confirmText="إلغاء المسيّر"
         onClose={() => setCancelId(null)}
         extra={<p className="mb-3 text-sm text-slate-500">يُعكس قيد الرواتب تلقائيًا. يمكن إعادة التشغيل بعد التصحيح.</p>}
@@ -1749,10 +1914,13 @@ export function EosbPage() {
   // When an employee is selected, autofill hireDate and salary
   const onSelectEmp = (id: string) => {
     setEmployeeId(id);
+    setResult(null);
+    setPostedEosb(null);
     const emp = employeeList.find((e: any) => e.id === id);
     if (emp) {
-      if (emp.hireDate) setHireDate(emp.hireDate);
-      const sal = Number(emp.basicSalary || emp.basic_salary || 0) + Number(emp.housingAllowance || 0) + Number(emp.transportAllowance || 0);
+      const hStr = emp.hireDate || emp.hire_date || emp.placements?.[0]?.effectiveFrom;
+      if (hStr) setHireDate(String(hStr).slice(0, 10));
+      const sal = Number(emp.basicSalary || emp.basic_salary || emp.compensation?.basicSalary || 0) + Number(emp.housingAllowance || 0) + Number(emp.transportAllowance || 0);
       if (sal > 0) setMonthlySalary(String(sal));
     }
   };

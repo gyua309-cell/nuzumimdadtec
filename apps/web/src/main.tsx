@@ -71,6 +71,7 @@ const EmployeeDetailPage = lazyNamed(loadHr, 'EmployeeDetailPage');
 const EmployeesPage = lazyNamed(loadHr, 'EmployeesPage');
 const PositionsPage = lazyNamed(loadHr, 'PositionsPage');
 const OperatingCycleHubPage = lazyNamed(() => import('./pages/operating-cycle'), 'OperatingCycleHubPage');
+const LeavesPage = lazyNamed(() => import('./pages/leaves'), 'LeavesPage');
 
 const loadCost = () => import('./pages/cost');
 const CostComponentsPage = lazyNamed(loadCost, 'CostComponentsPage');
@@ -187,6 +188,7 @@ function Root() {
           <Route path="org/calendars" element={<CalendarsPage />} />
           <Route path="org/taxes" element={<TaxesPage />} />
           <Route path="hr/positions" element={<PositionsPage />} />
+          <Route path="hr/leaves" element={<LeavesPage />} />
           <Route path="hr/employees" element={<EmployeesPage />} />
           <Route path="hr/employees/:id" element={<EmployeeDetailPage />} />
           <Route path="hr/operating-cycle" element={<OperatingCycleHubPage />} />

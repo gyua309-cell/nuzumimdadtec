@@ -24,6 +24,18 @@ export const defaultFiscalPeriodsList = [
   { id: 'fp-2026-10', name: 'أكتوبر 2026', startDate: '2026-10-01', endDate: '2026-10-31', status: 'CLOSED', isAdjustmentPeriod: false },
   { id: 'fp-2026-11', name: 'نوفمبر 2026', startDate: '2026-11-01', endDate: '2026-11-30', status: 'OPEN', isAdjustmentPeriod: false },
   { id: 'fp-2026-12', name: 'ديسمبر 2026', startDate: '2026-12-01', endDate: '2026-12-31', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-01', name: 'يناير 2027', startDate: '2027-01-01', endDate: '2027-01-31', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-02', name: 'فبراير 2027', startDate: '2027-02-01', endDate: '2027-02-28', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-03', name: 'مارس 2027', startDate: '2027-03-01', endDate: '2027-03-31', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-04', name: 'أبريل 2027', startDate: '2027-04-01', endDate: '2027-04-30', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-05', name: 'مايو 2027', startDate: '2027-05-01', endDate: '2027-05-31', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-06', name: 'يونيو 2027', startDate: '2027-06-01', endDate: '2027-06-30', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-07', name: 'يوليو 2027', startDate: '2027-07-01', endDate: '2027-07-31', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-08', name: 'أغسطس 2027', startDate: '2027-08-01', endDate: '2027-08-31', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-09', name: 'سبتمبر 2027', startDate: '2027-09-01', endDate: '2027-09-30', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-10', name: 'أكتوبر 2027', startDate: '2027-10-01', endDate: '2027-10-31', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-11', name: 'نوفمبر 2027', startDate: '2027-11-01', endDate: '2027-11-30', status: 'OPEN', isAdjustmentPeriod: false },
+  { id: 'fp-2027-12', name: 'ديسمبر 2027', startDate: '2027-12-01', endDate: '2027-12-31', status: 'OPEN', isAdjustmentPeriod: false },
 ];
 
 const BUILTIN_DEFAULTS: Record<string, any[]> = {

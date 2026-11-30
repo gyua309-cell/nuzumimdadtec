@@ -13,7 +13,7 @@ import { ExportEngine } from '../engine/export-engine';
 import { JournalLinkBadge } from '../components/JournalPreviewPill';
 
 import { FormModal, REF } from '../components/forms';
-import { ActionButton, ActionGroup, AddButton, Badge, EmptyState, ErrorState, Field, Loading, Modal, PageHeader, Pager, Stat, useToast } from '../components/ui';
+import { ActionButton, ActionGroup, AddButton, Badge, ConfirmDialog, EmptyState, ErrorState, Field, Loading, Modal, PageHeader, Pager, Stat, useToast } from '../components/ui';
 
 const ProjStatus = ({ s }: { s: string }) => (
   <Badge color={PROJECT_STATUS[s]?.color}>{PROJECT_STATUS[s]?.label ?? s}</Badge>
@@ -76,6 +76,8 @@ export function ProjectsPage() {
   const [statusFilter, setStatusFilter] = useState('');
   const [creating, setCreating] = useState(false);
   const [importingOpen, setImportingOpen] = useState(false);
+  const [delProjTarget, setDelProjTarget] = useState<any | null>(null);
+  const [delProjBusy, setDelProjBusy] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => { setSearch(q); setPage(1); }, 300);
     return () => clearTimeout(t);
@@ -290,16 +292,7 @@ export function ProjectsPage() {
                             <ActionButton
                               variant="delete"
                               title="حذف المشروع"
-                              onClick={() => {
-                                if (confirm(`هل أنت متأكد من حذف المشروع ${p.nameAr}؟`)) {
-                                  api.del(`/projects/${p.id}`)
-                                    .then(() => {
-                                      toast.success('تم حذف المشروع وجميع سجلاته المرتبطة');
-                                      qc.invalidateQueries();
-                                    })
-                                    .catch((err) => toast.error(err));
-                                }
-                              }}
+                              onClick={() => setDelProjTarget(p)}
                             />
                           </ActionGroup>
                         </td>
@@ -313,13 +306,34 @@ export function ProjectsPage() {
           )}
       </div>
       <FormModal
-        open={creating} wide title="إضافة مشروع (مسودة)"
+        open={creating} wide title="إضافة مشروع جديد"
         fields={projectFormFields}
         onClose={() => setCreating(false)}
         onSubmit={async (b) => {
           const p: any = await api.post('/projects', b);
           qc.invalidateQueries({ queryKey: ['/projects'] });
           nav(`/prj/projects/${p.id}`);
+        }}
+      />
+      <ConfirmDialog
+        open={!!delProjTarget}
+        title="حذف مشروع وسجلاته"
+        message={delProjTarget ? `هل أنت متأكد من حذف المشروع (${delProjTarget.code} — ${delProjTarget.nameAr}) وجميع ارتباطاته غير المرحّلة؟` : ''}
+        busy={delProjBusy}
+        onClose={() => setDelProjTarget(null)}
+        onConfirm={async () => {
+          if (!delProjTarget) return;
+          setDelProjBusy(true);
+          try {
+            await api.del(`/projects/${delProjTarget.id}`);
+            toast.success('تم حذف المشروع وجميع سجلاته المرتبطة');
+            setDelProjTarget(null);
+            qc.invalidateQueries();
+          } catch (err) {
+            toast.error(err);
+          } finally {
+            setDelProjBusy(false);
+          }
         }}
       />
       <CsvImportModal
@@ -1078,6 +1092,8 @@ export function ServicePricesPage() {
   const toast = useToast();
   const [page, setPage] = useState(1);
   const [adding, setAdding] = useState(false);
+  const [endSpTarget, setEndSpTarget] = useState<any | null>(null);
+  const [endSpBusy, setEndSpBusy] = useState(false);
   const list = useQuery({
     queryKey: ['/service-prices', page],
     queryFn: () => api.get<Page<any>>('/service-prices', { page, pageSize: 50 }),
@@ -1278,16 +1294,7 @@ export function ServicePricesPage() {
                               <button
                                 className="btn-ghost size-7 p-0 text-rose-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40"
                                 title="إنهاء هذا السعر اليوم"
-                                onClick={async () => {
-                                  if (!confirm('إنهاء هذا السعر اليوم؟')) return;
-                                  try {
-                                    await api.post(`/service-prices/${sp.id}/end`, { effectiveTo: new Date().toISOString().slice(0, 10) });
-                                    qc.invalidateQueries({ queryKey: ['/service-prices'] });
-                                    toast.success('تم الإنهاء');
-                                  } catch (e) {
-                                    toast.error(e);
-                                  }
-                                }}
+                                onClick={() => setEndSpTarget(sp)}
                               >
                                 <Trash2 className="size-3.5" />
                               </button>
@@ -1307,6 +1314,28 @@ export function ServicePricesPage() {
         open={adding} title="إضافة سعر خدمة افتراضي" fields={fields} wide
         onClose={() => setAdding(false)}
         onSubmit={async (b) => { await api.post('/service-prices', b); qc.invalidateQueries({ queryKey: ['/service-prices'] }); }}
+      />
+      <ConfirmDialog
+        open={!!endSpTarget}
+        title="إنهاء سريان سعر الخدمة"
+        message={endSpTarget ? `هل تريد إنهاء سعر الخدمة للموظف ${endSpTarget.employeeName} (${money(endSpTarget.price)} ${endSpTarget.currencyCode || 'SAR'}) ابتداءً من اليوم؟` : ''}
+        confirmText="إنهاء السريان"
+        busy={endSpBusy}
+        onClose={() => setEndSpTarget(null)}
+        onConfirm={async () => {
+          if (!endSpTarget) return;
+          setEndSpBusy(true);
+          try {
+            await api.post(`/service-prices/${endSpTarget.id}/end`, { effectiveTo: new Date().toISOString().slice(0, 10) });
+            qc.invalidateQueries();
+            setEndSpTarget(null);
+            toast.success('تم إنهاء سريان سعر الخدمة وتحديث محركات الإيراد والربحية');
+          } catch (e) {
+            toast.error(e);
+          } finally {
+            setEndSpBusy(false);
+          }
+        }}
       />
     </div>
   );

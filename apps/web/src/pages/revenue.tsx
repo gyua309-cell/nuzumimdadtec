@@ -288,6 +288,25 @@ export function ProfitabilityPage() {
   const { filters, setFilters, resetAll, queryParams } = useReportFilters({
     syncUrl: true,
   });
+  const periodsQ = useQuery({
+    queryKey: ['/fiscal-periods', 'profitability-default'],
+    queryFn: () => api.get<any>('/fiscal-periods', { pageSize: 50 }),
+    staleTime: 60_000,
+  });
+  useEffect(() => {
+    if (filters.periodId) return;
+    const raw = periodsQ.data;
+    const list: any[] = Array.isArray(raw) ? raw : (raw?.data ?? []);
+    if (!list.length) return;
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const activeOpen =
+      list.find((p) => !p.isAdjustmentPeriod && p.status === 'OPEN' && p.startDate <= todayIso && p.endDate >= todayIso) ||
+      list.find((p) => !p.isAdjustmentPeriod && p.status === 'OPEN') ||
+      list.find((p) => !p.isAdjustmentPeriod);
+    if (activeOpen?.id) {
+      setFilters({ periodId: activeOpen.id, from: activeOpen.startDate, to: activeOpen.endDate });
+    }
+  }, [periodsQ.data, filters.periodId, setFilters]);
   const periodId = filters.periodId;
   const fx = useReportCurrency(filters.currencyCode, filters.to || filters.asOf);
   const cv = (v: any) => fx.convert(v);
@@ -415,7 +434,7 @@ export function ProfitabilityPage() {
     <div className="space-y-5">
       <PageHeader
         title="لوحة الربحية الشاملة والمصروفات الإدارية"
-        subtitle="تحليل الربحية متعدد المستويات (المشاريع، الموظفين مع الوقت غير المستغل، والعملاء) وفق وثيقة دورة العمل Business Process."
+        subtitle="تحليل الربحية متعدد المستويات (المشاريع، الموظفين مع الوقت غير المستغل، والعملاء) وفق دورة العمل المالية المتكاملة."
         icon={BarChart3}
         badge={
           <Badge color="emerald" dot>
@@ -595,7 +614,7 @@ export function ProfitabilityPage() {
               }`}
               onClick={() => handleTabChange('retroactive')}
             >
-              <History className="size-3.5" /> التسويات والأثر الرجعي (Sec 18 & 29)
+              <History className="size-3.5" /> التسويات والأثر الرجعي
             </button>
             <button
               className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 transition-colors ${
@@ -977,10 +996,10 @@ export function ProfitabilityPage() {
 }
 
 const ADJ_KIND_META: Record<string, { label: string; color: string; sign: '+' | '-' }> = {
-  RETROACTIVE_REVENUE: { label: 'إيراد بأثر رجعي (Sec 18)', color: 'blue', sign: '+' },
-  REVENUE: { label: 'تسوية إيراد مباشرة (Sec 29)', color: 'green', sign: '+' },
-  DIRECT_COST: { label: 'تسوية تكلفة مباشرة (Sec 29)', color: 'amber', sign: '-' },
-  OVERHEAD: { label: 'تسوية مصروفات إدارية (Sec 29)', color: 'purple', sign: '-' },
+  RETROACTIVE_REVENUE: { label: 'إيراد بأثر رجعي لشهر سابق', color: 'blue', sign: '+' },
+  REVENUE: { label: 'تسوية إيراد مباشرة', color: 'green', sign: '+' },
+  DIRECT_COST: { label: 'تسوية تكلفة مباشرة', color: 'amber', sign: '-' },
+  OVERHEAD: { label: 'تسوية مصروفات إدارية وعامة', color: 'purple', sign: '-' },
 };
 
 function AdjustmentsAndRetroTab({
@@ -1027,9 +1046,9 @@ function AdjustmentsAndRetroTab({
         <div className="flex items-start gap-2 max-w-4xl">
           <History className="size-4 shrink-0 text-blue-600 mt-0.5" />
           <div className="space-y-1">
-            <strong>تسويات الإيراد بأثر رجعي وتسويات النتائج الإدارية (Sections 18 & 29):</strong>
+            <strong>تسويات الإيراد بأثر رجعي وتسويات النتائج الإدارية:</strong>
             <p>
-              لا يتم المساس بأرقام الفترات التاريخية المغلقة مطلقاً؛ بل تُسجل تسويات الإيراد بأثر رجعي (Section 18) أو تسويات النتائج المعتمدة — إيراد / تكلفة مباشرة / مصروفات عامة (Section 29) داخل الفترة المفتوحة مع دورة اعتماد كاملة (Draft → Pending → Approved/Rejected) وقيد محاسبي تلقائي وسجل تدقيق.
+              لا يتم المساس بأرقام الفترات التاريخية المغلقة مطلقاً؛ بل تُسجل تسويات الإيراد بأثر رجعي أو تسويات النتائج المعتمدة (إيراد / تكلفة مباشرة / مصروفات عامة) داخل الفترة المفتوحة مع دورة اعتماد كاملة وقيد محاسبي تلقائي وسجل تدقيق.
             </p>
           </div>
         </div>
@@ -1046,10 +1065,10 @@ function AdjustmentsAndRetroTab({
           <span className="text-[11px] font-bold text-slate-500 mb-1">تصفية حسب نوع التسوية</span>
           <select className="input h-8 text-xs" value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
             <option value="ALL">جميع التسويات ({rows.length})</option>
-            <option value="RETROACTIVE_REVENUE">أثر رجعي للإيراد (Sec 18)</option>
-            <option value="REVENUE">تسوية إيراد مباشرة (Sec 29)</option>
-            <option value="DIRECT_COST">تسوية تكلفة مباشرة (Sec 29)</option>
-            <option value="OVERHEAD">تسوية مصروفات إدارية (Sec 29)</option>
+            <option value="RETROACTIVE_REVENUE">أثر رجعي للإيراد</option>
+            <option value="REVENUE">تسوية إيراد مباشرة</option>
+            <option value="DIRECT_COST">تسوية تكلفة مباشرة</option>
+            <option value="OVERHEAD">تسوية مصروفات إدارية</option>
           </select>
         </div>
       </div>
@@ -1232,7 +1251,18 @@ function CreateRetroactiveAdjustmentModal({
   });
 
   useEffect(() => {
-    if (open && currentPeriodId) setFiscalPeriodId(currentPeriodId);
+    if (!open) return;
+    setAdjustmentKind('RETROACTIVE_REVENUE');
+    setEmployeeId('');
+    setProjectId('');
+    setOriginalPeriodId('fp-2026-10');
+    setFiscalPeriodId(currentPeriodId || 'fp-2026-11');
+    setPricingBasis('DAILY');
+    setUnits('2');
+    setUnitPrice('1000');
+    setAmount('2000');
+    setCurrencyCode('SAR');
+    setAdjustmentReason('');
   }, [open, currentPeriodId]);
 
   const handleSubmit = async (initialStatus: 'DRAFT' | 'PENDING_APPROVAL' | 'APPROVED' = 'APPROVED') => {
@@ -1316,7 +1346,7 @@ function CreateRetroactiveAdjustmentModal({
       dirty={Boolean(employeeId || projectId || adjustmentReason)}
       saving={busy}
       onSaveShortcut={() => handleSubmit('APPROVED')}
-      title="تسجيل تسوية إيراد أثر رجعي / تسوية نتائج إدارية (Sec 18 & 29)"
+      title="تسجيل تسوية إيراد أثر رجعي / تسوية نتائج إدارية"
       footer={
         <>
           <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>إلغاء</button>
@@ -1333,13 +1363,13 @@ function CreateRetroactiveAdjustmentModal({
       }
     >
       <div className="space-y-4 text-xs">
-        <FormSection title="تصنيف التسوية ونطاقها" subtitle="تحديد هل هي تسوية أثر رجعي أم تسوية نتائج إدارية (Section 29)" columns={2}>
+        <FormSection title="تصنيف التسوية ونطاقها" subtitle="تحديد نوع التسوية (أثر رجعي لفترة مغلقة أو تسوية نتائج إدارية)" columns={2}>
           <Field label="نوع التسوية" required>
             <select className="input w-full" value={adjustmentKind} onChange={(e) => setAdjustmentKind(e.target.value as any)}>
-              <option value="RETROACTIVE_REVENUE">تسوية إيراد بأثر رجعي لشهر سابق مغلق (Sec 18)</option>
-              <option value="REVENUE">تسوية إيراد إضافية مباشرة (Sec 29)</option>
-              <option value="DIRECT_COST">تسوية تكلفة مباشرة لمشروع/موظف (Sec 29)</option>
-              <option value="OVERHEAD">تسوية مصروفات إدارية وعامة Overhead (Sec 29)</option>
+              <option value="RETROACTIVE_REVENUE">تسوية إيراد بأثر رجعي لشهر سابق مغلق</option>
+              <option value="REVENUE">تسوية إيراد إضافية مباشرة</option>
+              <option value="DIRECT_COST">تسوية تكلفة مباشرة لمشروع/موظف</option>
+              <option value="OVERHEAD">تسوية مصروفات إدارية وعامة (Overhead)</option>
             </select>
           </Field>
           <Field label="فترة التسجيل والاعتراف (الفترة المفتوحة)" required>

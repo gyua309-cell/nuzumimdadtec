@@ -1427,7 +1427,7 @@ export function ClosingPage() {
   const activeEmps = empList.filter((e: any) => e.status === 'ACTIVE');
   const pricesList: any[] = Array.isArray(qPrices.data) ? qPrices.data : (qPrices.data?.data ?? []);
   const allocList: any[] = Array.isArray(qAllocs.data) ? qAllocs.data : (qAllocs.data?.data ?? []);
-  const activeAllocs = allocList.filter((a: any) => a.status === 'ACTIVE');
+  const activeAllocs = allocList.filter((a: any) => !a.endDate || a.status === 'ACTIVE');
   const overAllocCount = activeAllocs.filter((a: any) => a.isOverAllocated).length;
   const varsList: any[] = Array.isArray(qVars.data) ? qVars.data : (qVars.data?.data ?? []);
   const draftVarsCount = varsList.filter((v: any) => v.status === 'DRAFT').length;
@@ -1512,7 +1512,7 @@ export function ClosingPage() {
     <div className="space-y-4">
       <PageHeader
         title="إقفال الفترات والمراجعة التنفيذية الشهرية"
-        subtitle="مراجعة المجالات الـ 9 واجتياز فحوصات الإقفال التلقائية (Sections 27 & 28) قبل إنشاء لقطة SHA-256 غير قابلة للتعديل."
+        subtitle="مراجعة المجالات الـ 9 واجتياز فحوصات الإقفال التلقائية قبل إنشاء لقطة رقمية موثقة غير قابلة للتعديل."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <Link to="/closing/snapshots" className="btn-secondary text-xs flex items-center gap-1.5">
@@ -1571,7 +1571,7 @@ export function ClosingPage() {
             <div className="card p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <div>
-                  <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">قائمة التحقق التنفيذية للمجالات الـ 9 قبل الإقفال (Section 27)</h3>
+                  <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">قائمة التحقق التنفيذية للمجالات الـ 9 قبل الإقفال</h3>
                   <p className="text-xs text-slate-500">مراجعة شاملة لكافة العمليات التشغيلية والمحاسبية قبل تجميد الفترة</p>
                 </div>
                 <Link to="/hr/operating-cycle" className="text-xs text-brand-600 hover:underline font-semibold flex items-center gap-1">
@@ -1608,7 +1608,9 @@ export function ClosingPage() {
             <div className="card overflow-hidden">
               <div className="border-b border-slate-200 px-4 py-3 font-semibold dark:border-slate-800 flex items-center justify-between">
                 <span>فحوصات الإقفال التلقائية</span>
-                {checks.data?.canClose ? (
+                {p?.status === 'CLOSED' ? (
+                  <Badge color="green">الفترة مقفلة ومعتمدة ✓</Badge>
+                ) : checks.data?.canClose ? (
                   <Badge color="green">جاهز للإقفال</Badge>
                 ) : (
                   <Badge color="amber">توجد عناصر تمنع الإقفال أو تحتاج مراجعة</Badge>
@@ -1865,21 +1867,21 @@ export function SnapshotsPage() {
                   />
                   <Stat
                     label="إيرادات الربحية المحلّلة"
-                    value={money(prof?.summary?.totalRevenue ?? 0)}
+                    value={money(prof?.summary?.totalRevenue ?? prof?.summary?.totalRevenueBase ?? 0)}
                     tone="blue"
-                    hint={compareId ? `المقارنة: ${money(cmpProf?.summary?.totalRevenue ?? 0)}` : undefined}
+                    hint={compareId ? `المقارنة: ${money(cmpProf?.summary?.totalRevenue ?? cmpProf?.summary?.totalRevenueBase ?? 0)}` : undefined}
                   />
                   <Stat
                     label="تكلفة الوقت غير المستغل (Bench)"
-                    value={money(prof?.summary?.totalUnutilizedCost ?? 0)}
+                    value={money(prof?.summary?.totalUnutilizedCost ?? prof?.summary?.totalUnutilizedCostBase ?? 0)}
                     tone="amber"
-                    hint={compareId ? `المقارنة: ${money(cmpProf?.summary?.totalUnutilizedCost ?? 0)}` : undefined}
+                    hint={compareId ? `المقارنة: ${money(cmpProf?.summary?.totalUnutilizedCost ?? cmpProf?.summary?.totalUnutilizedCostBase ?? 0)}` : undefined}
                   />
                   <Stat
                     label="صافي ربح الربحية الإدارية"
-                    value={money(prof?.summary?.totalNetProfit ?? 0)}
+                    value={money(prof?.summary?.totalNetProfit ?? prof?.summary?.totalProfitBase ?? 0)}
                     tone="green"
-                    hint={compareId ? `المقارنة: ${money(cmpProf?.summary?.totalNetProfit ?? 0)}` : undefined}
+                    hint={compareId ? `المقارنة: ${money(cmpProf?.summary?.totalNetProfit ?? cmpProf?.summary?.totalProfitBase ?? 0)}` : undefined}
                   />
                 </div>
 
@@ -1887,7 +1889,7 @@ export function SnapshotsPage() {
                   <div className="card p-3 bg-slate-50/70 dark:bg-slate-900/40">
                     <div className="font-bold mb-1 text-slate-700 dark:text-slate-200">سياسة توزيع المصروفات العامة (Overhead) المعتمدة وقت الإقفال</div>
                     <div className="text-slate-600 dark:text-slate-400">
-                      الأسلوب: <b>{snapData.overheadPolicy.allocationMethod}</b> • الإجمالي المسجّل: <b>{money(snapData.overheadPolicy.totalPoolAmount ?? 0)}</b>
+                      الأسلوب: <b>{snapData.overheadPolicy.allocationMethod ?? snapData.overheadPolicy.method ?? 'PERCENTAGE'}</b> • الإجمالي المسجّل: <b>{money(snapData.overheadPolicy.totalPoolAmount ?? snapData.overheadPolicy.rate ?? 0)}</b>
                     </div>
                   </div>
                 )}
@@ -1937,10 +1939,10 @@ export function SnapshotsPage() {
                             <tr key={e.employeeId}>
                               <td className="font-medium">{e.employeeName}</td>
                               <td className="num">{money(e.revenueBase)}</td>
-                              <td className="num">{money(e.totalDirectCostBase)}</td>
-                              <td className="num text-amber-600">{money(e.unutilizedCostBase)}</td>
-                              <td className="num">{money(e.overheadAllocatedBase)}</td>
-                              <td className={`num font-bold ${Number(e.netProfitBase) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{money(e.netProfitBase)}</td>
+                              <td className="num">{money(e.totalDirectCostBase ?? e.directCostBase ?? 0)}</td>
+                              <td className="num text-amber-600">{money(e.unutilizedCostBase ?? 0)}</td>
+                              <td className="num">{money(e.overheadAllocatedBase ?? e.overheadBase ?? 0)}</td>
+                              <td className={`num font-bold ${Number(e.netProfitBase ?? e.grossProfitBase ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{money(e.netProfitBase ?? e.grossProfitBase ?? 0)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1964,9 +1966,9 @@ export function SnapshotsPage() {
                             <tr key={pr.projectId}>
                               <td><span className="font-semibold">{pr.projectName}</span> <span className="text-slate-400">({pr.clientName})</span></td>
                               <td className="num">{money(pr.revenueBase)}</td>
-                              <td className="num">{money(pr.totalDirectCostBase)}</td>
-                              <td className="num">{money(pr.overheadAllocatedBase)}</td>
-                              <td className={`num font-bold ${Number(pr.netProfitBase) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{money(pr.netProfitBase)}</td>
+                              <td className="num">{money(pr.totalDirectCostBase ?? pr.directCostBase ?? 0)}</td>
+                              <td className="num">{money(pr.overheadAllocatedBase ?? pr.overheadBase ?? 0)}</td>
+                              <td className={`num font-bold ${Number(pr.netProfitBase ?? pr.grossProfitBase ?? 0) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>{money(pr.netProfitBase ?? pr.grossProfitBase ?? 0)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -1986,11 +1988,11 @@ export function SnapshotsPage() {
                   </div>
                   <div className="card p-3 space-y-1">
                     <div className="text-slate-500">إجمالي إيرادات قائمة الدخل</div>
-                    <div className="font-bold num text-emerald-600">{money(snapData?.incomeStatement?.period?.totalRevenue ?? 0)}</div>
+                    <div className="font-bold num text-emerald-600">{money(snapData?.incomeStatement?.period?.totalRevenue ?? snapData?.incomeStatement?.period?.revenue ?? 0)}</div>
                   </div>
                   <div className="card p-3 space-y-1">
                     <div className="text-slate-500">إجمالي مصروفات قائمة الدخل</div>
-                    <div className="font-bold num text-amber-600">{money(snapData?.incomeStatement?.period?.totalExpense ?? 0)}</div>
+                    <div className="font-bold num text-amber-600">{money(snapData?.incomeStatement?.period?.totalExpense ?? (Number(snapData?.incomeStatement?.period?.directCost ?? 0) + Number(snapData?.incomeStatement?.period?.operatingExpenses ?? 0)))}</div>
                   </div>
                 </div>
                 {snapData?.trialBalance?.financial?.rows && (

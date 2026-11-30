@@ -12,7 +12,7 @@ import { ExportMenu } from '../components/ExportMenu';
 import { ExportEngine } from '../engine/export-engine';
 import { FormModal, PeriodSelect, REF } from '../components/forms';
 import { JournalLinkBadge } from '../components/JournalPreviewPill';
-import { ActionButton, ActionGroup, AddButton, Badge, EmptyState, ErrorState, Field, Loading, PageHeader, Pager, ReasonDialog, Stat, useToast } from '../components/ui';
+import { ActionButton, ActionGroup, AddButton, Badge, ConfirmDialog, EmptyState, ErrorState, Field, Loading, PageHeader, Pager, ReasonDialog, Stat, useToast } from '../components/ui';
 
 const AssetStatus = ({ s }: { s: string }) => <Badge color={ASSET_STATUS[s]?.color}>{ASSET_STATUS[s]?.label ?? s}</Badge>;
 
@@ -79,6 +79,8 @@ export function AssetsPage() {
   const [status, setStatus] = useState('');
   const [creating, setCreating] = useState(false);
   const [importingOpen, setImportingOpen] = useState(false);
+  const [delTarget, setDelTarget] = useState<any | null>(null);
+  const [delBusy, setDelBusy] = useState(false);
   useEffect(() => {
     const t = setTimeout(() => { setSearch(q); setPage(1); }, 300);
     return () => clearTimeout(t);
@@ -318,16 +320,7 @@ export function AssetsPage() {
                             <ActionButton
                               variant="delete"
                               title="حذف الأصل"
-                              onClick={() => {
-                                if (confirm(`هل أنت متأكد من حذف الأصل ${a.name}؟`)) {
-                                  api.del(`/assets/${a.id}`)
-                                    .then(() => {
-                                      toast.success('تم حذف الأصل بنجاح');
-                                      qc.invalidateQueries({ queryKey: ['/assets'] });
-                                    })
-                                    .catch((err) => toast.error(err));
-                                }
-                              }}
+                              onClick={() => setDelTarget(a)}
                             />
                           )}
                         </ActionGroup>
@@ -341,8 +334,29 @@ export function AssetsPage() {
           </>
         )}
       </div>
-      <FormModal open={creating} wide title="إضافة أصل (مسودة)" fields={assetFormFields} onClose={() => setCreating(false)}
+      <FormModal open={creating} wide title="إضافة أصل جديد وعهدة" fields={assetFormFields} onClose={() => setCreating(false)}
         onSubmit={async (b) => { const a: any = await api.post('/assets', b); qc.invalidateQueries({ queryKey: ['/assets'] }); nav(`/assets/list/${a.id}`); }} />
+      <ConfirmDialog
+        open={!!delTarget}
+        title="حذف أصل مسودة"
+        message={delTarget ? `هل أنت متأكد من حذف الأصل ${delTarget.name} (${delTarget.assetNo})؟` : ''}
+        busy={delBusy}
+        onClose={() => setDelTarget(null)}
+        onConfirm={async () => {
+          if (!delTarget) return;
+          setDelBusy(true);
+          try {
+            await api.del(`/assets/${delTarget.id}`);
+            toast.success('تم حذف الأصل بنجاح');
+            setDelTarget(null);
+            qc.invalidateQueries({ queryKey: ['/assets'] });
+          } catch (err) {
+            toast.error(err);
+          } finally {
+            setDelBusy(false);
+          }
+        }}
+      />
       <CsvImportModal
         open={importingOpen}
         onClose={() => setImportingOpen(false)}
@@ -364,6 +378,7 @@ export function AssetDetailPage() {
   const toast = useToast();
   const base = useBaseCurrency();
   const [modal, setModal] = useState<string | null>(null);
+  const [confirmDelDetail, setConfirmDelDetail] = useState(false);
   const key = ['asset', id];
   const q = useQuery({ queryKey: key, queryFn: () => api.get<any>(`/assets/${id}`) });
   const refresh = (d?: any) => { if (d) qc.setQueryData(key, d); else qc.invalidateQueries({ queryKey: key }); qc.invalidateQueries({ queryKey: ['/assets'] }); };
@@ -451,13 +466,13 @@ export function AssetDetailPage() {
             </button>
             {draft && <button className="btn-primary text-xs flex items-center gap-1.5" onClick={() => setModal('activate')}><Play className="size-3.5" /> تفعيل الأصل</button>}
             {a.status !== 'DISPOSED' && !draft && <button className="btn-secondary text-xs" onClick={() => setModal('dispose')}>استبعاد</button>}
-            {draft && <button className="btn-secondary text-xs text-rose-600" onClick={() => confirm('حذف المسودة؟') && del.mutate()}><Trash2 className="size-3.5" /></button>}
+            {draft && <button className="btn-secondary text-xs text-rose-600" onClick={() => setConfirmDelDetail(true)}><Trash2 className="size-3.5" /></button>}
             <Link to="/assets/list" className="btn-secondary text-xs flex items-center gap-1.5"><ArrowRight className="size-3.5" /> الأصول</Link>
           </div>
         }
       />
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-        <Stat label="التكلفة" value={money(a.costBase)} hint={`${money(a.acquisitionCost)} ${a.currencyCode} × ${Number(a.exchangeRate)}`} />
+        <Stat label="التكلفة" value={money(a.costBase)} hint={`${money(a.acquisitionCost)} ${a.currencyCode} × ${Number(a.exchangeRate || 1)}`} />
         <Stat label="مجمع الإهلاك المرحّل" value={money(a.accumulatedBase)} hint={base} />
         <Stat label="القيمة الدفترية" value={money(a.netBookValueBase)} hint={base} tone="blue" />
         <Stat label="الإهلاك" value={`${a.usefulLifeMonths} شهر`} hint={`${DEP_METHOD[a.depreciationMethod]} • ${date(a.depreciationStart)} ← ${date(a.depreciationEnd)}`} />
@@ -494,7 +509,7 @@ export function AssetDetailPage() {
             <thead><tr><th>الشهر</th><th>القسط</th><th>المجمع</th><th>القيمة الدفترية</th><th>الحالة</th></tr></thead>
             <tbody>
               {schedule.map((r: any) => (
-                <tr key={r.month}><td>{r.month.slice(0, 7)}</td><td className="num">{money(r.amount)}</td><td className="num">{money(r.accumulated)}</td><td className="num">{money(r.netBookValue)}</td><td>{r.posted ? <Badge color="green">مرحّل #{r.runNo}</Badge> : <Badge>مجدول</Badge>}</td></tr>
+                <tr key={r.month}><td>{r.month.slice(0, 7)}</td><td className="num">{money(r.amount ?? r.amountBase)}</td><td className="num">{money(r.accumulated ?? r.accumulatedBase)}</td><td className="num">{money(r.netBookValue ?? r.netBookValueBase)}</td><td>{r.posted ? <Badge color="green">مرحّل #{r.runNo}</Badge> : <Badge>مجدول</Badge>}</td></tr>
               ))}
             </tbody>
           </table>
@@ -522,6 +537,17 @@ export function AssetDetailPage() {
           { name: 'bankAccountId', label: 'البنك / الصندوق', type: 'ref', ref: REF.bank },
           { name: 'reason', label: 'السبب', type: 'textarea', required: true },
         ]} />
+      <ConfirmDialog
+        open={confirmDelDetail}
+        title="حذف مسودة الأصل"
+        message={`هل أنت متأكد من حذف الأصل ${a.assetNo} — ${a.name}؟`}
+        busy={del.isPending}
+        onClose={() => setConfirmDelDetail(false)}
+        onConfirm={() => {
+          setConfirmDelDetail(false);
+          del.mutate();
+        }}
+      />
     </div>
   );
 }
@@ -533,6 +559,7 @@ export function DepreciationPage() {
   const base = useBaseCurrency();
   const [periodId, setPeriodId] = useState('');
   const [cancelId, setCancelId] = useState<string | null>(null);
+  const [confirmRunOpen, setConfirmRunOpen] = useState(false);
   const [view, setView] = useState<string | null>(null);
   const preview = useQuery({ queryKey: ['dep-preview', periodId], enabled: !!periodId, queryFn: () => api.get<any>('/depreciation-runs/preview', { periodId }) });
   const runs = useQuery({ queryKey: ['dep-runs'], queryFn: () => api.get<Page<any>>('/depreciation-runs', { pageSize: 50 }) });
@@ -579,7 +606,7 @@ export function DepreciationPage() {
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div className="flex flex-wrap items-end gap-3">
             <Field label="الفترة"><PeriodSelect value={periodId} onChange={setPeriodId} /></Field>
-            <button className="btn-primary" disabled={!preview.data || !!preview.data.existingRunId || preview.data.lines.length === 0 || run.isPending} onClick={() => confirm('ترحيل الإهلاك لهذه الفترة؟') && run.mutate()}>
+            <button className="btn-primary" disabled={!preview.data || !!preview.data.existingRunId || preview.data.lines.length === 0 || run.isPending} onClick={() => setConfirmRunOpen(true)}>
               <Play className="size-4" /> ترحيل الإهلاك
             </button>
           </div>
@@ -600,7 +627,7 @@ export function DepreciationPage() {
                     <thead><tr><th>الأصل</th><th>الشهر</th><th>الموظف</th><th>أيام</th><th>المبلغ</th></tr></thead>
                     <tbody>
                       {preview.data.lines.map((l: any, i: number) => (
-                        <tr key={i}><td>{l.assetNo} — {l.assetName}</td><td>{l.month.slice(0, 7)}</td><td>{l.employeeId ? '✓ موظف' : <span className="text-slate-400">بدون عهدة</span>}</td><td className="num">{l.days}</td><td className="num">{money(l.amountBase)}</td></tr>
+                        <tr key={i}><td>{l.assetNo} — {l.assetName}</td><td>{l.month.slice(0, 7)}</td><td>{l.employeeName ? `✓ ${l.employeeName}` : l.employeeId ? '✓ موظف' : <span className="text-slate-400">بدون عهدة</span>}</td><td className="num">{l.days}</td><td className="num">{money(l.amountBase)}</td></tr>
                       ))}
                     </tbody>
                   </table>
@@ -640,6 +667,19 @@ export function DepreciationPage() {
       <ReasonDialog open={!!cancelId} danger title="إلغاء تشغيل الإهلاك" confirmText="إلغاء التشغيل" onClose={() => setCancelId(null)}
         extra={<p className="mb-3 text-sm text-slate-500">يُعكس قيد الإهلاك بقيد عكسي (لا يُحذف) ويمكن إعادة التشغيل بعد التصحيح.</p>}
         onConfirm={async (reason) => { try { await api.post(`/depreciation-runs/${cancelId}/cancel`, { reason }); toast.success('تم الإلغاء'); setCancelId(null); done(); } catch (e) { toast.error(e); } }} />
+      <ConfirmDialog
+        open={confirmRunOpen}
+        title="ترحيل قسط الإهلاك الشهري"
+        message={`هل تريد ترحيل تشغيل الإهلاك لهذه الفترة وتوليد القيد المحاسبي التلقائي؟ (${preview.data?.assetCount ?? 0} أصل — ${money(preview.data?.totalAmountBase ?? 0)} ${base})`}
+        confirmText="تأكيد الترحيل"
+        danger={false}
+        busy={run.isPending}
+        onClose={() => setConfirmRunOpen(false)}
+        onConfirm={() => {
+          setConfirmRunOpen(false);
+          run.mutate();
+        }}
+      />
     </div>
   );
 }

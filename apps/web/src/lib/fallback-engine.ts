@@ -216,12 +216,12 @@ export const defaultCostProfilesList = [
 ];
 
 export const defaultVariableTypesList = [
-  { id: 'vt-bonus', code: 'VAR-BON', nameAr: 'بونص أداء استثنائي', category: 'BONUS', calcMethod: 'FIXED', defaultMultiplier: '1.0', affectsCost: true, isProjectLinked: false, isActive: true },
-  { id: 'vt-overtime', code: 'VAR-OT', nameAr: 'ساعات عمل إضافي (Overtime)', category: 'OVERTIME', calcMethod: 'HOURS_RATE', defaultMultiplier: '1.5', affectsCost: true, isProjectLinked: true, isActive: true },
-  { id: 'vt-additional', code: 'VAR-ADD', nameAr: 'أجر إضافي خاص بمشروع (Additional Pay)', category: 'ADDITIONAL_PAY', calcMethod: 'DAYS_RATE', defaultMultiplier: '1.0', affectsCost: true, isProjectLinked: true, isActive: true },
-  { id: 'vt-reward', code: 'VAR-REW', nameAr: 'مكافأة نسبة من الأساسي', category: 'REWARD', calcMethod: 'PCT_BASIC', defaultMultiplier: '1.0', affectsCost: true, isProjectLinked: false, isActive: true },
-  { id: 'vt-allowance', code: 'VAR-ALW', nameAr: 'بدل انتقالات ومهام خاصة', category: 'ALLOWANCE', calcMethod: 'FIXED', defaultMultiplier: '1.0', affectsCost: true, isProjectLinked: false, isActive: true },
-  { id: 'vt-deduction', code: 'VAR-DED', nameAr: 'خصم غياب أو جزاء إداري', category: 'DEDUCTION', calcMethod: 'DAYS_RATE', defaultMultiplier: '1.0', affectsCost: false, isProjectLinked: false, isActive: true },
+  { id: 'vt-bonus', code: 'VAR-BON', nameAr: 'بونص أداء استثنائي', category: 'BONUS', calcMethod: 'FIXED', defaultMultiplier: '1.0', affectsCost: true, affectsProfitability: true, isProjectLinked: false, isActive: true },
+  { id: 'vt-overtime', code: 'VAR-OT', nameAr: 'ساعات عمل إضافي (Overtime)', category: 'OVERTIME', calcMethod: 'HOURS_RATE', defaultMultiplier: '1.5', affectsCost: true, affectsProfitability: true, isProjectLinked: true, isActive: true },
+  { id: 'vt-additional', code: 'VAR-ADD', nameAr: 'أجر إضافي خاص بمشروع (Additional Pay)', category: 'ADDITIONAL_PAY', calcMethod: 'DAYS_RATE', defaultMultiplier: '1.0', affectsCost: true, affectsProfitability: true, isProjectLinked: true, isActive: true },
+  { id: 'vt-reward', code: 'VAR-REW', nameAr: 'مكافأة نسبة من الأساسي', category: 'REWARD', calcMethod: 'PCT_BASIC', defaultMultiplier: '1.0', affectsCost: true, affectsProfitability: true, isProjectLinked: false, isActive: true },
+  { id: 'vt-allowance', code: 'VAR-ALW', nameAr: 'بدل انتقالات ومهام خاصة', category: 'ALLOWANCE', calcMethod: 'FIXED', defaultMultiplier: '1.0', affectsCost: true, affectsProfitability: true, isProjectLinked: false, isActive: true },
+  { id: 'vt-deduction', code: 'VAR-DED', nameAr: 'خصم غياب أو جزاء إداري', category: 'DEDUCTION', calcMethod: 'DAYS_RATE', defaultMultiplier: '1.0', affectsCost: false, affectsProfitability: false, isProjectLinked: false, isActive: true },
 ];
 
 export const defaultAccountsList = [
@@ -1308,6 +1308,24 @@ export interface AssignmentEconomicsResult {
   priceSource: 'PROJECT_OVERRIDE' | 'ASSIGNMENT_RATE' | 'EMPLOYEE_SERVICE_PRICE' | 'EMPLOYEE_DEFAULT';
 }
 
+export function isServicePriceActiveForPeriod(
+  sp: any,
+  period?: { startDate?: string; endDate?: string } | null,
+): boolean {
+  if (!sp) return false;
+  const effFrom = sp.effectiveFrom ? String(sp.effectiveFrom).slice(0, 10) : '';
+  const effTo = sp.effectiveTo ? String(sp.effectiveTo).slice(0, 10) : '';
+  const pStart = period?.startDate ? String(period.startDate).slice(0, 10) : '';
+  const pEnd = period?.endDate ? String(period.endDate).slice(0, 10) : '';
+  if (pEnd && effFrom && effFrom > pEnd) return false;
+  if (!effTo) return true;
+  if (sp.endedManually) {
+    return Boolean(pEnd && effTo > pEnd);
+  }
+  if (!pStart) return false;
+  return effTo >= pStart;
+}
+
 export function computeAssignmentEconomics(params: {
   assignment: any;
   employee?: any | null;
@@ -1320,7 +1338,13 @@ export function computeAssignmentEconomics(params: {
   const a = params.assignment || {};
   const emp = params.employee || null;
   const prj = params.project || null;
-  const spList = (params.servicePrices || []).filter((sp: any) => !sp.effectiveTo || !params.period?.startDate || sp.effectiveTo >= params.period.startDate);
+  const spList = (params.servicePrices || [])
+    .filter((sp: any) => isServicePriceActiveForPeriod(sp, params.period))
+    .sort((x: any, y: any) => {
+      const openDiff = Number(!y.effectiveTo) - Number(!x.effectiveTo);
+      if (openDiff !== 0) return openDiff;
+      return String(y.effectiveFrom || '').localeCompare(String(x.effectiveFrom || ''));
+    });
 
   const workingDays = Math.max(1, Number(a.workingDaysInMonth || a.working_days_in_month || 22));
   const isDaysBasis = String(a.allocationBasis || '').toUpperCase() === 'DAYS';

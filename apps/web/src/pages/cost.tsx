@@ -11,7 +11,7 @@ import { useReportCurrency } from '../lib/fx-display';
 import { CALC_METHOD, COMPONENT_NATURE, COMPONENT_TYPE, COST_BEHAVIOR, opts, POSTING_TREATMENT, PROFITABILITY_TREATMENT, TAX_TREATMENT } from '../lib/labels';
 import { ActiveBadge, CrudPage, FieldDef } from '../components/CrudPage';
 import { FormModal, PeriodSelect, REF } from '../components/forms';
-import { Badge, EmptyState, ErrorState, Field, Loading, PageHeader, Stat, useToast } from '../components/ui';
+import { Badge, ConfirmDialog, EmptyState, ErrorState, Field, Loading, PageHeader, Stat, useToast } from '../components/ui';
 import { CostLinesTable } from './hr';
 
 // ------------------------------------------------------------------ cost components
@@ -89,6 +89,8 @@ export function CostProfileDetailPage() {
   const qc = useQueryClient();
   const toast = useToast();
   const [modal, setModal] = useState(false);
+  const [endLineTarget, setEndLineTarget] = useState<string | null>(null);
+  const [delLineTarget, setDelLineTarget] = useState<string | null>(null);
   const key = ['cost-profile', id];
   const q = useQuery({ queryKey: key, queryFn: () => api.get<any>(`/cost-profiles/${id}`) });
   const act = useMutation({
@@ -187,8 +189,8 @@ export function CostProfileDetailPage() {
                     <td className="whitespace-nowrap text-xs">{date(l.effectiveFrom)} ← {l.effectiveTo ? date(l.effectiveTo) : 'مفتوح'} {current && <Badge color="green">ساري</Badge>}</td>
                     <td>
                       <div className="flex justify-end gap-1">
-                        {!l.effectiveTo && <button className="btn-ghost h-7 px-2" title="إنهاء" onClick={() => { const d = prompt('آخر يوم للمكون (YYYY-MM-DD)', today()); if (d) act.mutate(() => api.post(`/cost-profiles/${id}/lines/${l.id}/end`, { effectiveTo: d })); }}><Square className="size-3.5" /></button>}
-                        <button className="btn-ghost h-7 px-2 text-rose-600" title="حذف (آخر إصدار)" onClick={() => confirm('حذف هذا الإصدار؟') && act.mutate(() => api.del(`/cost-profiles/${id}/lines/${l.id}`))}><Trash2 className="size-3.5" /></button>
+                        {!l.effectiveTo && <button className="btn-ghost h-7 px-2" title="إنهاء" onClick={() => setEndLineTarget(l.id)}><Square className="size-3.5" /></button>}
+                        <button className="btn-ghost h-7 px-2 text-rose-600" title="حذف (آخر إصدار)" onClick={() => setDelLineTarget(l.id)}><Trash2 className="size-3.5" /></button>
                       </div>
                     </td>
                   </tr>
@@ -216,11 +218,36 @@ export function CostProfileDetailPage() {
           { name: 'effectiveTo', label: 'إلى', type: 'date' },
         ]}
       />
+      <FormModal
+        open={!!endLineTarget}
+        title="إنهاء سريان مكون التكلفة"
+        onClose={() => setEndLineTarget(null)}
+        initial={{ effectiveTo: today() }}
+        fields={[{ name: 'effectiveTo', label: 'تاريخ آخر يوم للمكون *', type: 'date', required: true }]}
+        onSubmit={async (b) => {
+          if (!endLineTarget) return;
+          qc.setQueryData(key, await api.post(`/cost-profiles/${id}/lines/${endLineTarget}/end`, b));
+          setEndLineTarget(null);
+        }}
+      />
+      <ConfirmDialog
+        open={!!delLineTarget}
+        title="حذف مكون من ملف التكلفة"
+        message="هل أنت متأكد من حذف هذا الإصدار من مكونات ملف التكلفة؟"
+        busy={act.isPending}
+        onClose={() => setDelLineTarget(null)}
+        onConfirm={() => {
+          if (!delLineTarget) return;
+          const targetId = delLineTarget;
+          setDelLineTarget(null);
+          act.mutate(() => api.del(`/cost-profiles/${id}/lines/${targetId}`));
+        }}
+      />
     </div>
   );
 }
 
-// ------------------------------------------------------------------ cost sheet (Sec 8 & 25)
+// ------------------------------------------------------------------ cost sheet
 export function CostSheetPage() {
   const base = useBaseCurrency();
   const [periodId, setPeriodId] = useState('');
@@ -262,7 +289,7 @@ export function CostSheetPage() {
       />
       <div className="card p-3 flex flex-wrap items-end gap-3">
         <Field label="الفترة"><PeriodSelect value={periodId} onChange={setPeriodId} /></Field>
-        <Field label="عملة العرض (Sec 25)">
+        <Field label="عملة العرض">
           <select
             className="input h-9 text-xs font-mono w-48"
             value={currencyCode || fx.baseCurrency}

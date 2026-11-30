@@ -23,7 +23,7 @@ import { ExportMenu } from '../components/ExportMenu';
 import { FormModal, PeriodOption, PeriodSelect, REF, usePeriods } from '../components/forms';
 import { SearchableSelect } from '../components/SearchableSelect';
 import { FieldDef } from '../components/CrudPage';
-import { Badge, EmptyState, ErrorState, Field, Loading, Modal, PageHeader, Spinner, Stat, useToast } from '../components/ui';
+import { Badge, ConfirmDialog, EmptyState, ErrorState, Field, Loading, Modal, PageHeader, Spinner, Stat, useToast } from '../components/ui';
 
 type PlannerTab = 'plan' | 'matrix' | 'rows';
 type FilterTier = 'ALL' | 'FULL' | 'PARTIAL' | 'BENCH' | 'OVER';
@@ -148,25 +148,44 @@ function MonthlyEmployeeSplitModal({
     const wd = Number(employee.workingDaysInMonth || 22);
     setWorkingDays(String(wd));
     setReason('');
-    const mapped: PlanLineDraft[] = (employee.items || []).map((a: any, idx: number) => {
-      const daysVal = a.allocatedDays != null ? Number(a.allocatedDays) : Number(((Number(a.allocationPct || 0) / 100) * wd).toFixed(2));
-      const pctVal = a.allocationPct != null ? Number(a.allocationPct) : Number(((daysVal / wd) * 100).toFixed(2));
-      return {
-        key: a.id || `line-${idx}-${Date.now()}`,
-        projectId: a.projectId || '',
-        allocationBasis: String(a.allocationBasis || '').toUpperCase() === 'PERCENTAGE' ? 'PERCENTAGE' : 'DAYS',
-        allocatedDays: String(daysVal),
-        allocationPct: String(pctVal),
-        billingBasis: (a.billingBasis || a.pricingBasis || 'DAILY') as 'DAILY' | 'MONTHLY' | 'HOURLY',
-        billableRate: a.billableRate != null ? String(a.billableRate) : '',
-        billingCurrency: a.billingCurrency || 'SAR',
-        roleTitle: a.roleTitle || '',
-        costCenterId: a.costCenterId || '',
-        notes: a.notes || '',
-      };
-    });
-    setLines(mapped);
-  }, [open, employee, period]);
+    const mapItems = (rawItems: any[]): PlanLineDraft[] =>
+      rawItems.map((a: any, idx: number) => {
+        const matchedPrj = allProjects.find(
+          (p) => p.id === a.projectId || (a.projectCode && p.code === a.projectCode),
+        );
+        const daysVal = a.allocatedDays != null ? Number(a.allocatedDays) : Number(((Number(a.allocationPct || 0) / 100) * wd).toFixed(2));
+        const pctVal = a.allocationPct != null ? Number(a.allocationPct) : Number(((daysVal / wd) * 100).toFixed(2));
+        return {
+          key: a.id || `line-${idx}-${Date.now()}`,
+          projectId: matchedPrj?.id || a.projectId || '',
+          allocationBasis: String(a.allocationBasis || '').toUpperCase() === 'PERCENTAGE' ? 'PERCENTAGE' : 'DAYS',
+          allocatedDays: String(daysVal),
+          allocationPct: String(pctVal),
+          billingBasis: (a.billingBasis || a.pricingBasis || 'DAILY') as 'DAILY' | 'MONTHLY' | 'HOURLY',
+          billableRate: a.billableRate != null ? String(a.billableRate) : '',
+          billingCurrency: a.billingCurrency || 'SAR',
+          roleTitle: a.roleTitle || '',
+          costCenterId: a.costCenterId || '',
+          notes: a.notes || '',
+        };
+      });
+
+    const initialItems = Array.isArray(employee.items) ? employee.items : [];
+    if (initialItems.length > 0) {
+      setLines(mapItems(initialItems));
+      return;
+    }
+    setLines([]);
+    // Safety fallback fetch if monthly plan summary indicates active assignments on period
+    if ((employee.projectCount ?? 0) > 0) {
+      void api.get<any>('/assignments', { periodId: period.id, employeeId: employee.employeeId, pageSize: 50 })
+        .then((res) => {
+          const rows = asArray(res);
+          if (rows.length > 0) setLines(mapItems(rows));
+        })
+        .catch(() => {});
+    }
+  }, [open, employee, period, allProjects]);
 
   const wDaysNum = Math.max(1, Number(workingDays || 22));
   const totalDays = lines.reduce((s, l) => s + Number(l.allocatedDays || 0), 0);
@@ -708,6 +727,8 @@ export function AssignmentsPlannerPage() {
   const [periodId, setPeriodId] = useState<string>(() => urlParams.get('periodId') || '');
   const [tab, setTab] = useState<PlannerTab>('plan');
   const [tierFilter, setTierFilter] = useState<FilterTier>('ALL');
+  const [rowActionTarget, setRowActionTarget] = useState<{ kind: 'end' | 'delete'; row: any } | null>(null);
+  const [rowActionBusy, setRowActionBusy] = useState(false);
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [showAllPeriodsInRows, setShowAllPeriodsInRows] = useState(false);
@@ -1344,16 +1365,7 @@ export function AssignmentsPlannerPage() {
                           {!a.endDate && (
                             <button
                               className="btn-ghost h-7 px-2 text-amber-700 text-xs"
-                              onClick={async () => {
-                                if (!confirm('إنهاء التخصيص عند نهاية الفترة؟')) return;
-                                try {
-                                  await api.post(`/assignments/${a.id}/end`, { endDate: selectedPeriod?.endDate || new Date().toISOString().slice(0, 10) });
-                                  refreshAll();
-                                  toast.success('تم إنهاء التخصيص');
-                                } catch (e) {
-                                  toast.error(e);
-                                }
-                              }}
+                              onClick={() => setRowActionTarget({ kind: 'end', row: a })}
                             >
                               إنهاء
                             </button>
@@ -1361,16 +1373,7 @@ export function AssignmentsPlannerPage() {
                           <button
                             title="حذف"
                             className="btn-ghost h-7 w-7 p-0 text-rose-600"
-                            onClick={async () => {
-                              if (!confirm('حذف سجل التخصيص؟')) return;
-                              try {
-                                await api.del(`/assignments/${a.id}`);
-                                refreshAll();
-                                toast.success('تم حذف التخصيص');
-                              } catch (e) {
-                                toast.error(e);
-                              }
-                            }}
+                            onClick={() => setRowActionTarget({ kind: 'delete', row: a })}
                           >
                             <Trash2 className="size-3.5" />
                           </button>
@@ -1418,6 +1421,40 @@ export function AssignmentsPlannerPage() {
         onSubmit={async (b) => {
           await api.post('/assignments', b);
           refreshAll();
+        }}
+      />
+      <ConfirmDialog
+        open={!!rowActionTarget}
+        title={rowActionTarget?.kind === 'end' ? 'إنهاء التخصيص' : 'حذف سجل التخصيص'}
+        message={
+          rowActionTarget?.kind === 'end'
+            ? `هل تريد إنهاء تخصيص الموظف ${rowActionTarget?.row?.employeeNameAr || rowActionTarget?.row?.employeeName || ''} بنهاية ${selectedPeriod?.name || 'الفترة'}؟`
+            : `هل أنت متأكد من حذف تخصيص الموظف ${rowActionTarget?.row?.employeeNameAr || rowActionTarget?.row?.employeeName || ''}؟`
+        }
+        confirmText={rowActionTarget?.kind === 'end' ? 'تأكيد الإنهاء' : 'تأكيد الحذف'}
+        danger={rowActionTarget?.kind === 'delete'}
+        busy={rowActionBusy}
+        onClose={() => setRowActionTarget(null)}
+        onConfirm={async () => {
+          if (!rowActionTarget) return;
+          setRowActionBusy(true);
+          try {
+            if (rowActionTarget.kind === 'end') {
+              await api.post(`/assignments/${rowActionTarget.row.id}/end`, {
+                endDate: selectedPeriod?.endDate || new Date().toISOString().slice(0, 10),
+              });
+              toast.success('تم إنهاء التخصيص');
+            } else {
+              await api.del(`/assignments/${rowActionTarget.row.id}`);
+              toast.success('تم حذف التخصيص');
+            }
+            setRowActionTarget(null);
+            refreshAll();
+          } catch (e) {
+            toast.error(e);
+          } finally {
+            setRowActionBusy(false);
+          }
         }}
       />
 
