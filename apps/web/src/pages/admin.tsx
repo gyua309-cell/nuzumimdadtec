@@ -60,30 +60,38 @@ export function AuditLogPage() {
         }
       />
       <div className="card overflow-hidden">
-        <div className="flex flex-wrap gap-2 border-b border-slate-200 p-3 dark:border-slate-800">
-          <input className="input w-48" dir="ltr" placeholder="الجدول (مثال: journal_entries)" value={f.table} onChange={(e) => setF({ ...f, table: e.target.value.trim() })} />
-          <select className="input w-36" value={f.action} onChange={(e) => setF({ ...f, action: e.target.value })}><option value="">كل العمليات</option>{Object.entries(AUDIT_ACTION).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
-          <input className="input w-72 font-mono text-xs" dir="ltr" placeholder="معرّف السجل" value={entityId} onChange={(e) => setEntityId(e.target.value.trim())} />
-          <input className="input w-40" dir="ltr" type="date" value={f.from} onChange={(e) => setF({ ...f, from: e.target.value })} />
-          <input className="input w-40" dir="ltr" type="date" value={f.to} onChange={(e) => setF({ ...f, to: e.target.value })} />
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 p-3 dark:border-slate-800">
+          <input className="input w-44 text-xs" dir="ltr" placeholder="الجدول (مثال: journal_entries)" value={f.table} onChange={(e) => setF({ ...f, table: e.target.value.trim() })} />
+          <select className="input w-40 text-xs" value={f.action} onChange={(e) => setF({ ...f, action: e.target.value })}><option value="">كل العمليات</option>{Object.entries(AUDIT_ACTION).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select>
+          <input className="input w-56 font-mono text-xs" dir="ltr" placeholder="معرّف السجل" value={entityId} onChange={(e) => setEntityId(e.target.value.trim())} />
+          <label className="flex items-center gap-1 text-xs text-slate-500">
+            <span>من:</span>
+            <input className="input w-36 text-xs" dir="ltr" lang="en" type="date" value={f.from} onChange={(e) => setF({ ...f, from: e.target.value })} />
+          </label>
+          <label className="flex items-center gap-1 text-xs text-slate-500">
+            <span>إلى:</span>
+            <input className="input w-36 text-xs" dir="ltr" lang="en" type="date" value={f.to} onChange={(e) => setF({ ...f, to: e.target.value })} />
+          </label>
         </div>
         {q.isLoading ? <Loading /> : q.error ? <div className="p-4"><ErrorState error={q.error} /></div> : (Array.isArray(q.data) ? q.data : (q.data?.data ?? [])).length === 0 ? <EmptyState text="لا توجد سجلات مطابقة." /> : (
           <>
-            <table className="table">
-              <thead><tr><th>الوقت</th><th>المستخدم</th><th>العملية</th><th>الجدول</th><th>المعرّف</th><th>الحقول المعدلة</th><th>السبب</th><th>IP</th></tr></thead>
-              <tbody>
-                {(Array.isArray(q.data) ? q.data : (q.data?.data ?? [])).map((a: any) => (
-                  <tr key={a.id} className="cursor-pointer" onClick={() => setSel(a)}>
-                    <td className="whitespace-nowrap">{dateTime(a.occurredAt)}</td><td>{a.userName ?? 'النظام'}</td>
-                    <td><Badge color={a.action === 'DELETE' ? 'red' : a.action === 'INSERT' ? 'green' : 'blue'}>{AUDIT_ACTION[a.action] ?? a.action}</Badge></td>
-                    <td className="font-mono text-xs" dir="ltr">{a.schemaName}.{a.tableName}</td>
-                    <td className="font-mono text-[11px]" dir="ltr">{a.entityId?.slice(0, 8)}…</td>
-                    <td className="max-w-xs break-words whitespace-normal text-xs leading-relaxed" dir="ltr">{(a.changedFields ?? []).join(', ')}</td>
-                    <td className="max-w-xs break-words whitespace-normal text-xs leading-relaxed">{a.reason ?? ''}</td><td className="text-xs" dir="ltr">{a.ip ?? ''}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="overflow-x-auto">
+              <table className="table text-xs">
+                <thead><tr><th>الوقت</th><th>المستخدم</th><th>العملية</th><th>الجدول</th><th>المعرّف</th><th>الحقول المعدلة</th><th>السبب</th><th>IP</th></tr></thead>
+                <tbody>
+                  {(Array.isArray(q.data) ? q.data : (q.data?.data ?? [])).map((a: any) => (
+                    <tr key={a.id} className="cursor-pointer" onClick={() => setSel(a)}>
+                      <td className="whitespace-nowrap">{dateTime(a.occurredAt)}</td><td>{a.userName ?? 'النظام'}</td>
+                      <td><Badge color={a.action === 'DELETE' ? 'red' : a.action === 'INSERT' ? 'green' : 'blue'}>{AUDIT_ACTION[a.action] ?? a.action}</Badge></td>
+                      <td className="font-mono text-xs" dir="ltr">{a.schemaName}.{a.tableName}</td>
+                      <td className="font-mono text-[11px]" dir="ltr">{a.entityId?.slice(0, 8)}…</td>
+                      <td className="max-w-xs break-words whitespace-normal text-xs leading-relaxed" dir="ltr">{(a.changedFields ?? []).join(', ')}</td>
+                      <td className="max-w-xs break-words whitespace-normal text-xs leading-relaxed">{a.reason ?? ''}</td><td className="text-xs" dir="ltr">{a.ip ?? ''}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
             <Pager {...q.data!.meta} onPage={setPage} />
           </>
         )}

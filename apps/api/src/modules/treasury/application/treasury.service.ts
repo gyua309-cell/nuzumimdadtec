@@ -1090,6 +1090,49 @@ export class TreasuryService {
     });
   }
 
+  async listReconciliationItems(companyId: string, bankAccountId?: string) {
+    const ba = bankAccountId
+      ? await this.db.one<{ id: string; code: string; name: string; gl_account_id: string; currency_code: string }>(
+          `SELECT id, code, name, gl_account_id, currency_code FROM acc.bank_accounts WHERE company_id = $1 AND id = $2`,
+          [companyId, bankAccountId],
+        )
+      : await this.db.one<{ id: string; code: string; name: string; gl_account_id: string; currency_code: string }>(
+          `SELECT id, code, name, gl_account_id, currency_code FROM acc.bank_accounts WHERE company_id = $1 AND is_active = true ORDER BY code ASC LIMIT 1`,
+          [companyId],
+        );
+    if (!ba) return { bankAccount: null, bookBalance: 0, clearedIds: [], items: [], unreconciledCount: 0 };
+
+    const recs = await this.db.query<{ cleared_line_ids: string[] | null }>(
+      `SELECT cleared_line_ids FROM acc.bank_reconciliations WHERE company_id = $1 AND bank_account_id = $2`,
+      [companyId, ba.id],
+    );
+    const reconciled = new Set<string>();
+    for (const r of recs) {
+      for (const lid of (Array.isArray(r.cleared_line_ids) ? r.cleared_line_ids : [])) reconciled.add(String(lid));
+    }
+    const rows = await this.db.query<any>(
+      `SELECT jl.id AS "lineId", je.id AS "journalEntryId", je.entry_no AS "entryNo", je.entry_date::text AS "entryDate",
+              je.reference, COALESCE(jl.description, je.description) AS description, je.source_module AS "sourceModule",
+              jl.debit_base::float8 AS debit, jl.credit_base::float8 AS credit,
+              (jl.debit_base - jl.credit_base)::float8 AS "netAmount"
+         FROM acc.journal_lines jl
+         JOIN acc.journal_entries je ON je.id = jl.entry_id
+        WHERE jl.company_id = $1 AND jl.account_id = $2 AND je.status = 'POSTED'
+        ORDER BY je.entry_date DESC, je.entry_no DESC`,
+      [companyId, ba.gl_account_id],
+    );
+    const items = rows.map((r) => ({ ...r, reconciled: reconciled.has(String(r.lineId)) }));
+    const bookBalance = items.reduce((s, r) => s + Number(r.netAmount || 0), 0);
+    return {
+      bankAccount: { id: ba.id, code: ba.code, name: ba.name, currencyCode: ba.currency_code },
+      bookBalance: Number(bookBalance.toFixed(2)),
+      clearedIds: Array.from(reconciled),
+      items,
+      unreconciledCount: items.filter((i) => !i.reconciled).length,
+      reconciledCount: items.filter((i) => i.reconciled).length,
+    };
+  }
+
   async listReconciliations(companyId: string, bankAccountId?: string) {
     const conds = [`r.company_id = $1`];
     const params: unknown[] = [companyId];

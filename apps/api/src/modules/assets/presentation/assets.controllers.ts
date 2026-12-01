@@ -4,7 +4,7 @@ import { listQuery, reasonSchema, uuid } from '../../../shared/http/common';
 import { activeCompanyId } from '../../../shared/http/request';
 import { ZodPipe } from '../../../shared/http/zod.pipe';
 import { RequirePermission } from '../../iam/presentation/decorators';
-import { AssetActivate, AssetCreate, AssetDispose, AssetsService, AssetUpdate, CategoryCreate, CustodyAssign, CustodyReturn } from '../application/assets.service';
+import { AssetActivate, AssetCreate, AssetDispose, AssetMaintenanceCreate, AssetsService, AssetTransfer, AssetUpdate, CategoryCreate, CustodyAssign, CustodyReturn } from '../application/assets.service';
 import { DepreciationService } from '../application/depreciation.service';
 
 const id = new ZodPipe(uuid);
@@ -117,6 +117,30 @@ export class AssetsController {
   @RequirePermission('ast.asset.view')
   schedule(@Param('id', id) aid: string) {
     return this.assets.schedule(activeCompanyId(), aid);
+  }
+
+  @Post(':id/transfer')
+  @RequirePermission('ast.asset.edit')
+  transfer(@Param('id', id) aid: string, @Body(new ZodPipe(AssetTransfer)) body: z.infer<typeof AssetTransfer>) {
+    return this.assets.transfer(activeCompanyId(), aid, body);
+  }
+
+  @Get(':id/maintenance')
+  @RequirePermission('ast.asset.view')
+  listMaintenance(@Param('id', id) aid: string) {
+    return this.assets.listMaintenance(activeCompanyId(), aid);
+  }
+
+  @Post(':id/maintenance')
+  @RequirePermission('ast.asset.edit')
+  addMaintenance(@Param('id', id) aid: string, @Body(new ZodPipe(AssetMaintenanceCreate)) body: z.infer<typeof AssetMaintenanceCreate>) {
+    return this.assets.addMaintenance(activeCompanyId(), aid, body);
+  }
+
+  @Delete(':id/maintenance/:logId')
+  @RequirePermission('ast.asset.edit')
+  removeMaintenance(@Param('id', id) aid: string, @Param('logId', id) logId: string) {
+    return this.assets.removeMaintenance(activeCompanyId(), aid, logId);
   }
 }
 

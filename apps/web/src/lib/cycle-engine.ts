@@ -50,6 +50,29 @@ export function resolveAccountByIdOrCode(accountId?: string | null, fallbackCode
   );
 }
 
+export function resolveTreasuryOrGlAccount(idOrCode?: string | null, fallbackCode = '10201'): { id: string; code: string; nameAr: string } {
+  const accounts = getNormalizedAccounts();
+  const banks = getEntityList<any>('bank_accounts', defaultBankAccountsList);
+  const bank = idOrCode ? banks.find((b) => b.id === idOrCode || b.code === idOrCode || b.glAccountId === idOrCode || b.glAccountCode === idOrCode) : null;
+  if (bank) {
+    const gl = accounts.find((a) => a.id === bank.glAccountId || a.code === bank.glAccountCode);
+    return {
+      id: bank.id,
+      code: gl?.code || bank.glAccountCode || fallbackCode,
+      nameAr: bank.name || gl?.nameAr || 'حساب بنكي',
+    };
+  }
+  const acc = resolveAccountByIdOrCode(idOrCode, fallbackCode);
+  return { id: acc?.id || fallbackCode, code: acc?.code || fallbackCode, nameAr: acc?.nameAr || 'حساب مالي' };
+}
+
+function resolveEmployeeCostCenterMeta(emp: any, explicitCostCenterId?: string | null): { costCenterId: string | null; costCenterNameAr: string | null } {
+  const centers = getEntityList<any>('cost_centers', []);
+  const cid = explicitCostCenterId || emp?.costCenterId || centers.find((cc) => emp && (cc.employeeId === emp.id || cc.id === `cc-emp-${emp.id}`))?.id || null;
+  const cc = cid ? centers.find((c) => c.id === cid || c.code === cid) : null;
+  return { costCenterId: cc?.id || cid || null, costCenterNameAr: cc?.nameAr || null };
+}
+
 // ============================================================================
 // 1. ZATCA Phase 2 TLV Base64 + UBL 2.1 XML Generator & Decoder
 // ============================================================================
@@ -1590,6 +1613,10 @@ export function createAssetItem(body: any): any {
       conditionIn: null,
     }] : [],
     schedule: [] as any[],
+    transferHistory: Array.isArray(body.transferHistory) ? body.transferHistory : [],
+    maintenanceLogs: Array.isArray(body.maintenanceLogs) ? body.maintenanceLogs : [],
+    totalMaintenanceCostBase: '0.00',
+    warrantyExpiryDate: body.warrantyExpiryDate || null,
     status: body.status || 'DRAFT',
     notes: body.notes || null,
     createdAt: new Date().toISOString(),
@@ -1762,6 +1789,195 @@ export function disposeAssetItem(assetId: string, body: any): any {
   a.disposalReason = body?.reason || 'استبعاد أصل';
   saveEntityItem('assets', a);
   return a;
+}
+
+export function transferAssetCustody(assetId: string, body: any): any {
+  return runLocalAtomicTx(['assets'], () => {
+    const assets = getEntityList<any>('assets', []);
+    const a = assets.find((x) => x.id === assetId || x.assetNo === assetId);
+    if (!a) throw new Error('الأصل غير موجود');
+    if (a.status === 'DISPOSED') throw new Error('لا يمكن نقل عهدة أصل مستبعد');
+
+    const transferDate = (body?.transferDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    const emps = getEntityList<any>('employees', []);
+    const centers = getEntityList<any>('cost_centers', []);
+    const toEmp = body?.employeeId ? emps.find((e) => e.id === body.employeeId || e.code === body.employeeId) : null;
+    if (body?.employeeId && !toEmp) throw new Error('الموظف المستلم غير موجود');
+
+    const prevCustId = a.custodianEmployeeId || null;
+    const prevCustName = a.custodianName || 'المستودع / بدون عهدة';
+    const nextCcId = body?.costCenterId !== undefined
+      ? (body.costCenterId || null)
+      : (toEmp ? resolveEmployeeCostCenterMeta(toEmp).costCenterId : a.costCenterId || null);
+    const nextCc = nextCcId ? centers.find((c) => c.id === nextCcId || c.code === nextCcId) : null;
+
+    const prevCustodies = (Array.isArray(a.custodies) ? a.custodies : []).map((c: any) =>
+      !c.effectiveTo ? { ...c, effectiveTo: transferDate, returnedDate: transferDate } : c,
+    );
+    if (toEmp) {
+      prevCustodies.push({
+        id: uid('acust'),
+        employeeId: toEmp.id,
+        employeeCode: toEmp.code || '',
+        employeeName: toEmp.fullNameAr || 'موظف',
+        effectiveFrom: transferDate,
+        effectiveTo: null,
+        assignedDate: transferDate,
+        returnedDate: null,
+        conditionOut: body?.condition || 'جيد جداً',
+        notes: body?.notes || null,
+      });
+    }
+
+    const trfEvent = {
+      id: uid('atrf'),
+      transferDate,
+      fromEmployeeId: prevCustId,
+      fromEmployeeName: prevCustName,
+      toEmployeeId: toEmp?.id || null,
+      toEmployeeName: toEmp?.fullNameAr || 'إرجاع للمستودع العام',
+      fromCostCenterId: a.costCenterId || null,
+      toCostCenterId: nextCc?.id || nextCcId || null,
+      toCostCenterName: nextCc?.nameAr || null,
+      toBranchId: body?.branchId || a.branchId || null,
+      condition: body?.condition || 'جيد',
+      notes: body?.notes || null,
+      createdAt: new Date().toISOString(),
+    };
+
+    a.custodies = prevCustodies;
+    a.transferHistory = [trfEvent, ...(Array.isArray(a.transferHistory) ? a.transferHistory : [])];
+    a.custodianEmployeeId = toEmp?.id || null;
+    a.custodianName = toEmp?.fullNameAr || '—';
+    a.costCenterId = nextCc?.id || nextCcId || null;
+    if (body?.branchId !== undefined) a.branchId = body.branchId || null;
+    saveEntityItem('assets', a);
+
+    recordAudit({
+      action: 'TRANSFER_ASSET_CUSTODY',
+      schemaName: 'assets',
+      tableName: 'assets',
+      entityId: a.id,
+      oldValues: { custodianEmployeeId: prevCustId, custodianName: prevCustName },
+      newValues: { custodianEmployeeId: a.custodianEmployeeId, custodianName: a.custodianName, costCenterId: a.costCenterId },
+      reason: body?.notes || `نقل عهدة الأصل ${a.assetNo} إلى ${trfEvent.toEmployeeName}`,
+    });
+
+    return a;
+  });
+}
+
+export function addAssetMaintenanceLog(assetId: string, body: any): any {
+  return runLocalAtomicTx(['assets', 'journal_entries'], () => {
+    const assets = getEntityList<any>('assets', []);
+    const a = assets.find((x) => x.id === assetId || x.assetNo === assetId);
+    if (!a) throw new Error('الأصل غير موجود');
+
+    const mDate = (body?.date || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    const costBase = round2(Number(body?.costBase || body?.cost || 0));
+    const kind = body?.kind || 'PREVENTIVE';
+    let je: any = null;
+
+    if (costBase > 0 && body?.postToGl !== false) {
+      assertPeriodOpen(mDate, `صيانة الأصل ${a.assetNo}`);
+      const bankGl = resolveBankGlCode(body?.bankAccountId, '10201');
+      const expAcc = resolveAccountByIdOrCode(body?.expenseAccountId, '50401');
+      const ccId = body?.costCenterId || a.costCenterId || undefined;
+      je = createAutoPostedJournalEntry({
+        entryDate: mDate,
+        fiscalPeriodId: resolvePeriodByIdOrDate(undefined, mDate)?.id,
+        journalType: 'EXPENSE',
+        sourceModule: 'ASSETS',
+        sourceType: 'ASSET_MAINTENANCE',
+        sourceId: a.id,
+        postingEvent: 'ASSET_MAINTENANCE_RECORDED',
+        reference: `MNT-${a.assetNo}`,
+        description: `مصروف صيانة (${kind === 'PREVENTIVE' ? 'دورية' : 'إصلاح'}) للأصل ${a.assetNo} — ${a.name}`,
+        lines: [
+          {
+            accountCode: expAcc.code,
+            debit: costBase,
+            credit: 0,
+            employeeId: a.custodianEmployeeId || undefined,
+            costCenterId: ccId,
+            currencyCode: 'SAR',
+            description: body?.description || `صيانة الأصل ${a.name}`,
+          },
+          {
+            accountCode: bankGl,
+            debit: 0,
+            credit: costBase,
+            costCenterId: ccId,
+            currencyCode: 'SAR',
+            description: `سداد فاتورة صيانة ${a.assetNo}`,
+          },
+        ],
+      });
+    }
+
+    const logItem = {
+      id: uid('amnt'),
+      date: mDate,
+      kind,
+      vendorName: body?.vendorName || null,
+      costBase: costBase.toFixed(2),
+      bankAccountId: body?.bankAccountId || null,
+      costCenterId: body?.costCenterId || a.costCenterId || null,
+      nextDueDate: body?.nextDueDate || null,
+      description: body?.description || 'صيانة وفحص تقني للأصل',
+      journalEntryId: je?.id || null,
+      journalEntryNo: je?.entryNo || null,
+      createdAt: new Date().toISOString(),
+    };
+
+    const logs = [logItem, ...(Array.isArray(a.maintenanceLogs) ? a.maintenanceLogs : [])];
+    a.maintenanceLogs = logs;
+    a.totalMaintenanceCostBase = round2(logs.reduce((s: number, l: any) => s + Number(l.costBase || 0), 0)).toFixed(2);
+    saveEntityItem('assets', a);
+
+    recordAudit({
+      action: 'ADD_ASSET_MAINTENANCE',
+      schemaName: 'assets',
+      tableName: 'assets',
+      entityId: a.id,
+      newValues: { logId: logItem.id, costBase: logItem.costBase, journalEntryNo: logItem.journalEntryNo },
+      reason: logItem.description,
+    });
+
+    return a;
+  });
+}
+
+export function deleteAssetMaintenanceLog(assetId: string, logId: string): any {
+  return runLocalAtomicTx(['assets', 'journal_entries'], () => {
+    const assets = getEntityList<any>('assets', []);
+    const a = assets.find((x) => x.id === assetId || x.assetNo === assetId);
+    if (!a) throw new Error('الأصل غير موجود');
+    const logs = Array.isArray(a.maintenanceLogs) ? a.maintenanceLogs : [];
+    const target = logs.find((l: any) => l.id === logId);
+    if (!target) throw new Error('سجل الصيانة غير موجود');
+
+    if (target.journalEntryId) {
+      assertPeriodOpen(target.date, `عكس قيد صيانة الأصل ${a.assetNo}`);
+      createReversalJournalEntry(target.journalEntryId, `حذف سجل صيانة الأصل ${a.assetNo}: ${target.description}`, undefined, { allowSourceSync: true });
+    }
+
+    const nextLogs = logs.filter((l: any) => l.id !== logId);
+    a.maintenanceLogs = nextLogs;
+    a.totalMaintenanceCostBase = round2(nextLogs.reduce((s: number, l: any) => s + Number(l.costBase || 0), 0)).toFixed(2);
+    saveEntityItem('assets', a);
+
+    recordAudit({
+      action: 'DELETE_ASSET_MAINTENANCE',
+      schemaName: 'assets',
+      tableName: 'assets',
+      entityId: a.id,
+      oldValues: target,
+      reason: `حذف سجل صيانة ${logId}`,
+    });
+
+    return a;
+  });
 }
 
 export function previewDepreciationRun(periodId?: string | null): any {
@@ -1967,7 +2183,8 @@ function computeCustodyMetrics(c: any): any {
 export function createCustodyItem(body: any): any {
   const emps = getEntityList<any>('employees', []);
   const emp = emps.find((e) => e.id === body.employeeId || e.code === body.employeeId);
-  const acc = resolveAccountByIdOrCode(body.disbursedFromAccountId, '10201');
+  const acc = resolveTreasuryOrGlAccount(body.disbursedFromAccountId, '10201');
+  const ccMeta = resolveEmployeeCostCenterMeta(emp, body.costCenterId);
   const cnt = getEntityList<any>('custodies', []).length + 1;
 
   const item = computeCustodyMetrics({
@@ -1978,6 +2195,8 @@ export function createCustodyItem(body: any): any {
     employeeCode: emp?.code || '',
     employeeNameAr: emp?.fullNameAr || 'أمين عهدة',
     employeeNameEn: emp?.fullNameEn || null,
+    cost_center_id: ccMeta.costCenterId,
+    costCenterNameAr: ccMeta.costCenterNameAr,
     title_ar: body.titleAr || 'عهدة تشغيلية',
     title_en: body.titleEn || null,
     purpose: body.purpose || null,
@@ -2044,7 +2263,7 @@ export function disburseCustodyItem(custId: string, body: any): any {
   const amt = Number(body?.disbursedAmount || c.requested_amount || 0);
   if (amt <= 0) throw new Error('مبلغ الصرف يجب أن يكون أكبر من صفر');
 
-  const sourceAcc = resolveAccountByIdOrCode(body?.disbursedFromAccountId || c.disbursed_from_account_id, '10201');
+  const sourceAcc = resolveTreasuryOrGlAccount(body?.disbursedFromAccountId || c.disbursed_from_account_id, '10201');
   const custodyGl = c.target_currency === 'EGP' ? '1310' : '1320';
   const { amountBase } = convertToBase(amt, c.source_currency || 'SAR', dDate);
 
@@ -2058,8 +2277,8 @@ export function disburseCustodyItem(custId: string, body: any): any {
     reference: body?.reference || `WIRE-${c.custody_no}`,
     description: `صرف العهدة النقدية ${c.custody_no} لأمين العهدة ${c.employeeNameAr}`,
     lines: [
-      { accountCode: custodyGl, debit: amountBase, credit: 0, employeeId: c.employee_id, currencyCode: 'SAR', description: `إثبات عهدة ${c.employeeNameAr} (${c.custody_no})` },
-      { accountCode: sourceAcc.code, debit: 0, credit: amountBase, employeeId: c.employee_id, currencyCode: c.source_currency || 'SAR', description: `حوالة صرف عهدة ${c.custody_no}` },
+      { accountCode: custodyGl, debit: amountBase, credit: 0, employeeId: c.employee_id, costCenterId: c.cost_center_id || undefined, currencyCode: 'SAR', description: `إثبات عهدة ${c.employeeNameAr} (${c.custody_no})` },
+      { accountCode: sourceAcc.code, debit: 0, credit: amountBase, employeeId: c.employee_id, costCenterId: c.cost_center_id || undefined, currencyCode: c.source_currency || 'SAR', description: `حوالة صرف عهدة ${c.custody_no}` },
     ],
   });
 
@@ -2241,6 +2460,9 @@ export function addCustodyExpenseLine(custId: string, body: any): any {
 
   const expAcc = resolveAccountByIdOrCode(body?.expenseAccountId, '50401');
   const prj = getEntityList<any>('projects', []).find((p) => p.id === body?.projectId);
+  const centers = getEntityList<any>('cost_centers', []);
+  const lineCcId = body?.costCenterId || prj?.costCenterId || c.cost_center_id || null;
+  const lineCc = lineCcId ? centers.find((x) => x.id === lineCcId || x.code === lineCcId) : null;
   const sub = Number(body?.subtotal || 0);
   const vatR = Number(body?.vatRate || 0);
   const vat = body?.vatAmount !== undefined ? Number(body.vatAmount) : round2(sub * (vatR / 100));
@@ -2259,6 +2481,9 @@ export function addCustodyExpenseLine(custId: string, body: any): any {
     expenseAccountNameAr: expAcc.nameAr,
     project_id: prj?.id || null,
     projectName: prj?.nameAr || null,
+    projectNameAr: prj?.nameAr || null,
+    cost_center_id: lineCc?.id || lineCcId || null,
+    costCenterNameAr: lineCc?.nameAr || null,
     vendor_name: body?.vendorName || null,
     description: body?.description || 'مصروف عهدة',
     currency_code: body?.currencyCode || c.target_currency || 'EGP',
@@ -2330,6 +2555,7 @@ export function settleCustodyExpenses(custId: string, body: any): any {
           credit: 0,
           employeeId: c.employee_id,
           projectId: l.project_id,
+          costCenterId: l.cost_center_id || c.cost_center_id || undefined,
           currencyCode: 'SAR',
           description: `${l.description} (${l.receipt_no || 'إيصال'})`,
         });
@@ -2543,6 +2769,142 @@ export function closeCustodyItem(custId: string, body: any): any {
   updated.remaining_balance_target = '0.00';
   saveEntityItem('custodies', updated);
   return updated;
+}
+
+export function updateCustodyItem(custId: string, body: any): any {
+  const list = getEntityList<any>('custodies', []);
+  const c = list.find((x) => x.id === custId || x.custody_no === custId);
+  if (!c) throw new Error('العهدة غير موجودة');
+
+  const emps = getEntityList<any>('employees', []);
+  const nextEmp = body?.employeeId ? emps.find((e) => e.id === body.employeeId || e.code === body.employeeId) : emps.find((e) => e.id === c.employee_id);
+  const ccMeta = resolveEmployeeCostCenterMeta(nextEmp, body?.costCenterId !== undefined ? body.costCenterId : c.cost_center_id);
+
+  if (c.status !== 'DRAFT') {
+    const updated = computeCustodyMetrics({
+      ...c,
+      cost_center_id: ccMeta.costCenterId,
+      costCenterNameAr: ccMeta.costCenterNameAr,
+      purpose: body?.purpose !== undefined ? body.purpose : c.purpose,
+      notes: body?.notes !== undefined ? body.notes : c.notes,
+    });
+    saveEntityItem('custodies', updated);
+    recordAudit({
+      action: 'UPDATE_CUSTODY',
+      schemaName: 'treasury',
+      tableName: 'custodies',
+      entityId: c.id,
+      oldValues: { cost_center_id: c.cost_center_id, notes: c.notes },
+      newValues: { cost_center_id: updated.cost_center_id, notes: updated.notes },
+      reason: `تحديث بيانات ومركز تكلفة العهدة ${c.custody_no}`,
+    });
+    return updated;
+  }
+
+  const acc = body?.disbursedFromAccountId !== undefined
+    ? (body.disbursedFromAccountId ? resolveTreasuryOrGlAccount(body.disbursedFromAccountId, '10201') : null)
+    : null;
+
+  const updated = computeCustodyMetrics({
+    ...c,
+    employee_id: nextEmp?.id || c.employee_id,
+    employeeCode: nextEmp?.code ?? c.employeeCode,
+    employeeNameAr: nextEmp?.fullNameAr ?? c.employeeNameAr,
+    employeeNameEn: nextEmp?.fullNameEn ?? c.employeeNameEn,
+    cost_center_id: ccMeta.costCenterId,
+    costCenterNameAr: ccMeta.costCenterNameAr,
+    title_ar: body?.titleAr ?? c.title_ar,
+    purpose: body?.purpose !== undefined ? body.purpose : c.purpose,
+    source_currency: body?.sourceCurrency ?? c.source_currency,
+    target_currency: body?.targetCurrency ?? c.target_currency,
+    requested_amount: body?.requestedAmount !== undefined ? Number(body.requestedAmount || 0).toFixed(2) : c.requested_amount,
+    disbursed_from_account_id: body?.disbursedFromAccountId !== undefined ? (body.disbursedFromAccountId || null) : c.disbursed_from_account_id,
+    disbursedFromAccountNameAr: acc ? acc.nameAr : (body?.disbursedFromAccountId === '' ? null : c.disbursedFromAccountNameAr),
+    notes: body?.notes !== undefined ? body.notes : c.notes,
+  });
+
+  saveEntityItem('custodies', updated);
+  recordAudit({
+    action: 'UPDATE_CUSTODY',
+    schemaName: 'treasury',
+    tableName: 'custodies',
+    entityId: c.id,
+    oldValues: { title_ar: c.title_ar, requested_amount: c.requested_amount, cost_center_id: c.cost_center_id },
+    newValues: { title_ar: updated.title_ar, requested_amount: updated.requested_amount, cost_center_id: updated.cost_center_id },
+    reason: `تعديل مسودة العهدة ${c.custody_no}`,
+  });
+  return updated;
+}
+
+export function deleteCustodyItem(custId: string): { deleted: boolean } {
+  const list = getEntityList<any>('custodies', []);
+  const c = list.find((x) => x.id === custId || x.custody_no === custId);
+  if (!c) throw new Error('العهدة غير موجودة');
+  if (c.status !== 'DRAFT') {
+    throw new Error('لا يمكن حذف عهدة تم صرفها أو ترحيل قيودها — استخدم خيار "إلغاء وعكس القيود" بدلاً من الحذف المباشر');
+  }
+  if ((c.lines || []).length > 0 || (c.settlements || []).length > 0 || c.disbursement_journal_entry_id) {
+    throw new Error('العهدة مرتبطة بسندات أو قيود محاسبية ولا يمكن حذفها مباشرة');
+  }
+  deleteEntityItem('custodies', c.id);
+  recordAudit({
+    action: 'DELETE_CUSTODY',
+    schemaName: 'treasury',
+    tableName: 'custodies',
+    entityId: c.id,
+    oldValues: { custody_no: c.custody_no, title_ar: c.title_ar, requested_amount: c.requested_amount },
+    reason: `حذف مسودة العهدة ${c.custody_no}`,
+  });
+  return { deleted: true };
+}
+
+export function cancelCustodyItem(custId: string, reason = 'إلغاء العهدة وعكس القيود المحاسبية'): any {
+  return runLocalAtomicTx(['custodies', 'journal_entries'], () => {
+    const list = getEntityList<any>('custodies', []);
+    const c = list.find((x) => x.id === custId || x.custody_no === custId);
+    if (!c) throw new Error('العهدة غير موجودة');
+    if (c.status === 'CANCELLED') return c;
+    if (c.status === 'CLOSED') throw new Error('العهدة مغلقة بالفعل ولا يمكن إلغاؤها');
+
+    const jeIds = new Set<string>();
+    if (c.disbursement_journal_entry_id) jeIds.add(String(c.disbursement_journal_entry_id));
+    if (c.closure_journal_entry_id) jeIds.add(String(c.closure_journal_entry_id));
+    for (const tr of (c.transfers || [])) {
+      if (tr.sa_journal_entry_id) jeIds.add(String(tr.sa_journal_entry_id));
+    }
+    for (const st of (c.settlements || [])) {
+      if (st.journal_entry_id) jeIds.add(String(st.journal_entry_id));
+    }
+
+    const revIds: string[] = [];
+    for (const jeId of jeIds) {
+      const je = getEntityList<any>('journal_entries', []).find((x) => x.id === jeId);
+      if (je && je.status === 'POSTED' && !je.reversedById) {
+        assertPeriodOpen(je.entryDate, `عكس قيد العهدة ${c.custody_no}`);
+        const rev = createReversalJournalEntry(je.id, `${reason} (${c.custody_no})`, undefined, { allowSourceSync: true });
+        if (rev?.id) revIds.push(rev.id);
+      }
+    }
+
+    const updated = computeCustodyMetrics({
+      ...c,
+      status: 'CANCELLED',
+      cancel_reason: reason,
+      cancelled_at: new Date().toISOString(),
+      reversal_journal_entry_ids: revIds,
+    });
+    saveEntityItem('custodies', updated);
+    recordAudit({
+      action: 'CANCEL_CUSTODY',
+      schemaName: 'treasury',
+      tableName: 'custodies',
+      entityId: c.id,
+      oldValues: { status: c.status, disbursed_amount: c.disbursed_amount },
+      newValues: { status: 'CANCELLED', cancel_reason: reason, reversalCount: revIds.length },
+      reason,
+    });
+    return updated;
+  });
 }
 
 export function computeCustodiesReport(params: { employeeId?: string; costCenterId?: string; projectId?: string; fromDate?: string; toDate?: string } = {}): any {

@@ -57,6 +57,7 @@ const assetFields = {
   depreciationMethod: z.enum(['STRAIGHT_LINE', 'DECLINING_BALANCE']).nullable().optional(),
   decliningRatePct: decimalString.nullable().optional(),
   depreciationStart: isoDate.nullable().optional(),
+  warrantyExpiryDate: isoDate.nullable().optional(),
   branchId: optUuid,
   costCenterId: optUuid,
   notes: z.string().trim().max(2000).nullable().optional(),
@@ -84,12 +85,29 @@ export const AssetDispose = z.object({
   bankAccountId: optUuid,
   reason: z.string().trim().min(3).max(1000),
 });
+export const AssetTransfer = z.object({
+  employeeId: optUuid,
+  transferDate: isoDate.optional(),
+  costCenterId: optUuid,
+  branchId: optUuid,
+  condition: z.string().trim().max(500).nullable().optional(),
+  notes: z.string().trim().max(1000).nullable().optional(),
+});
+export const AssetMaintenanceCreate = z.object({
+  date: isoDate.optional(),
+  kind: z.enum(['PREVENTIVE', 'REPAIR', 'UPGRADE', 'INSPECTION']).default('PREVENTIVE'),
+  vendorName: z.string().trim().max(300).nullable().optional(),
+  costBase: nonNegativeDecimal.default('0'),
+  nextDueDate: isoDate.nullable().optional(),
+  description: z.string().trim().min(1).max(1000),
+});
 
 const COLS: Record<string, string> = {
   assetNo: 'asset_no', name: 'name', categoryId: 'category_id', assetKind: 'asset_kind', serialNo: 'serial_no', purchaseDate: 'purchase_date',
   acquisitionCost: 'acquisition_cost', currencyCode: 'currency_code', exchangeRate: 'exchange_rate', costBase: 'cost_base',
   residualValueBase: 'residual_value_base', usefulLifeMonths: 'useful_life_months', depreciationMethod: 'depreciation_method',
-  decliningRatePct: 'declining_rate_pct', depreciationStart: 'depreciation_start', depreciationEnd: 'depreciation_end', branchId: 'branch_id',
+  decliningRatePct: 'declining_rate_pct', depreciationStart: 'depreciation_start', depreciationEnd: 'depreciation_end',
+  warrantyExpiryDate: 'warranty_expiry_date', branchId: 'branch_id',
   costCenterId: 'cost_center_id', notes: 'notes',
 };
 const SELECT = `a.id, ${Object.entries(COLS).map(([k, c]) => `a.${c} AS "${k}"`).join(', ')}, a.status, a.disposal_date AS "disposalDate",
@@ -469,5 +487,74 @@ export class AssetsService {
       },
       { reason: input.reason },
     );
+  }
+
+  async transfer(companyId: string, id: string, input: z.infer<typeof AssetTransfer>) {
+    return this.db.tx(async () => {
+      const a = await this.lock(companyId, id);
+      if (a.status === 'DISPOSED') throw new DomainError('ASSET_NOT_ACTIVE', 'Cannot transfer disposed asset');
+      const transferDate = input.transferDate ?? new Date().toISOString().slice(0, 10);
+      const curCust = await this.db.one<{ employee_id: string }>(
+        `SELECT employee_id FROM ast.asset_custodies WHERE company_id = $1 AND asset_id = $2 AND effective_to IS NULL ORDER BY effective_from DESC LIMIT 1`,
+        [companyId, id],
+      );
+      if (curCust) {
+        await endSeries(this.db, { table: 'ast.asset_custodies', companyId, keys: { asset_id: id } }, transferDate);
+      }
+      if (input.employeeId) {
+        const e = await this.db.one<{ hire_date: string; termination_date: string | null }>(
+          'SELECT hire_date, termination_date FROM hr.employees WHERE company_id = $1 AND id = $2',
+          [companyId, input.employeeId],
+        );
+        if (!e) throw new NotFoundError('Employee', input.employeeId);
+        await supersede(
+          this.db,
+          { table: 'ast.asset_custodies', companyId, keys: { asset_id: id } },
+          transferDate,
+          { employee_id: input.employeeId, notes: input.notes ?? null },
+          e.termination_date ?? null,
+        );
+      }
+      await this.db.query(
+        `UPDATE ast.assets SET branch_id = COALESCE($3, branch_id), cost_center_id = COALESCE($4, cost_center_id), updated_by = sys.current_user_id()
+          WHERE company_id = $1 AND id = $2`,
+        [companyId, id, input.branchId ?? null, input.costCenterId ?? null],
+      );
+      await this.db.query(
+        `INSERT INTO ast.asset_transfers (company_id, asset_id, transfer_date, from_employee_id, to_employee_id, from_branch_id, to_branch_id, from_cost_center_id, to_cost_center_id, condition_note, notes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [
+          companyId, id, transferDate, curCust?.employee_id ?? null, input.employeeId ?? null,
+          a.branch_id ?? null, input.branchId ?? a.branch_id ?? null, a.cost_center_id ?? null, input.costCenterId ?? a.cost_center_id ?? null,
+          input.condition ?? null, input.notes ?? null,
+        ],
+      );
+      return this.get(companyId, id);
+    });
+  }
+
+  async listMaintenance(companyId: string, assetId: string) {
+    return this.db.query(
+      `SELECT id, asset_id AS "assetId", maintenance_date AS date, maintenance_type AS kind, vendor_name AS "vendorName",
+              cost_base AS "costBase", next_due_date AS "nextDueDate", journal_entry_id AS "journalEntryId", notes AS description, created_at AS "createdAt"
+         FROM ast.asset_maintenance_logs WHERE company_id = $1 AND asset_id = $2 ORDER BY maintenance_date DESC, created_at DESC`,
+      [companyId, assetId],
+    );
+  }
+
+  async addMaintenance(companyId: string, assetId: string, input: z.infer<typeof AssetMaintenanceCreate>) {
+    await this.lock(companyId, assetId);
+    const mDate = input.date ?? new Date().toISOString().slice(0, 10);
+    await this.db.query(
+      `INSERT INTO ast.asset_maintenance_logs (company_id, asset_id, maintenance_date, maintenance_type, vendor_name, cost_base, next_due_date, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [companyId, assetId, mDate, input.kind, input.vendorName ?? null, input.costBase ?? '0', input.nextDueDate ?? null, input.description],
+    );
+    return this.get(companyId, assetId);
+  }
+
+  async removeMaintenance(companyId: string, assetId: string, logId: string) {
+    await this.db.query('DELETE FROM ast.asset_maintenance_logs WHERE company_id = $1 AND asset_id = $2 AND id = $3', [companyId, assetId, logId]);
+    return this.get(companyId, assetId);
   }
 }

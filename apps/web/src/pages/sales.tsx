@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight, BarChart3, Building2, Code2, Cpu, FileCheck2,
-  FileSpreadsheet, FileText, Filter, PieChart, Plus, Printer, RotateCcw, Save, Send, ShieldCheck, Sparkles,
+  FileSpreadsheet, FileText, Filter, PieChart, Plus, Printer, RotateCcw, Save, Search, Send, ShieldCheck, Sparkles,
   Terminal, Trash2, User, Wallet,
 } from 'lucide-react';
 import { api, Page } from '../lib/api';
@@ -17,8 +17,9 @@ import { TreasuryPaymentModal } from '../components/TreasuryPaymentModal';
 import { JournalLinkBadge } from '../components/JournalPreviewPill';
 
 import { PrintEngine } from '../engine/print-engine';
+import { ExportEngine } from '../engine/export-engine';
 import {
-  ActionButton, ActionGroup, AddButton, Badge, EmptyState, ErrorState, Field, FormSection, Loading, Modal, PageHeader,
+  ActionButton, ActionGroup, AddButton, Badge, ConfirmDialog, EmptyState, ErrorState, Field, FormSection, Loading, Modal, PageHeader,
   ReasonDialog, Stat, useToast,
 } from '../components/ui';
 
@@ -116,17 +117,24 @@ export function InvoicesPage() {
 
   const [typeFilter, setTypeFilter] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<string>('');
+  const [paymentFilter, setPaymentFilter] = useState<string>('');
+  const [search, setSearch] = useState<string>('');
   const [showAutoModal, setShowAutoModal] = useState(false);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
+  const [postTargetId, setPostTargetId] = useState<string | null>(null);
+  const [repairTargetId, setRepairTargetId] = useState<string | null>(null);
+  const [payTargetInv, setPayTargetInv] = useState<any | null>(null);
 
   const invoices = useQuery({
-    queryKey: ['/invoices', typeFilter, statusFilter],
+    queryKey: ['/invoices', typeFilter, statusFilter, paymentFilter, search],
     queryFn: () =>
       api.get<Page<any>>('/invoices', {
         pageSize: 100,
         type: typeFilter || undefined,
         status: statusFilter || undefined,
+        paymentStatus: paymentFilter || undefined,
+        search: search || undefined,
       }),
   });
 
@@ -142,6 +150,12 @@ export function InvoicesPage() {
   const totalVat = list
     .filter((x) => x.status !== 'CANCELLED')
     .reduce((acc, x) => acc + (x.invoiceType === 'CREDIT_NOTE' ? -Number(x.vatAmount) : Number(x.vatAmount)), 0);
+  const totalCollected = list
+    .filter((x) => x.status === 'POSTED' && x.invoiceType !== 'CREDIT_NOTE')
+    .reduce((acc, x) => acc + Number(x.paidAmount || 0), 0);
+  const overdueCount = list.filter(
+    (x) => x.status === 'POSTED' && (x.paymentStatus || 'UNPAID') !== 'PAID' && x.dueDate && String(x.dueDate).slice(0, 10) < today(),
+  ).length;
 
   const doCancel = async (reason: string) => {
     if (!cancelTargetId) return;
@@ -155,22 +169,24 @@ export function InvoicesPage() {
     }
   };
 
-  const doPost = async (id: string) => {
-    if (!confirm('ترحيل هذه الفاتورة وتوليد قيدها المحاسبي؟ (الإرسال لهيئة الزكاة منفصل ولم يُفعَّل بعد)')) return;
+  const confirmPost = async () => {
+    if (!postTargetId) return;
     try {
-      await api.post(`/invoices/${id}/post`);
+      await api.post(`/invoices/${postTargetId}/post`);
       toast.success('تم ترحيل الفاتورة وتوليد القيد المحاسبي');
+      setPostTargetId(null);
       qc.invalidateQueries({ queryKey: ['/invoices'] });
     } catch (e) {
       toast.error(e);
     }
   };
 
-  const doRepair = async (id: string) => {
-    if (!confirm('هذه الفاتورة مرحّلة بلا قيد محاسبي، فلا تظهر إيراداتها وضريبتها في الدفاتر. توليد القيد الآن؟')) return;
+  const confirmRepair = async () => {
+    if (!repairTargetId) return;
     try {
-      await api.post(`/invoices/${id}/repair-journal`);
+      await api.post(`/invoices/${repairTargetId}/repair-journal`);
       toast.success('تم توليد القيد المحاسبي للفاتورة');
+      setRepairTargetId(null);
       qc.invalidateQueries({ queryKey: ['/invoices'] });
     } catch (e) {
       toast.error(e);
@@ -251,9 +267,9 @@ export function InvoicesPage() {
 
       {/* KPI Stats */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <Stat label="إجمالي الفواتير" value={String(totalCount)} tone="indigo" icon={FileText} hint="سجلات الفوترة الإلكترونية" />
-        <Stat label="فواتير معتمدة ومرحّلة" value={String(postedCount)} tone="green" icon={ShieldCheck} progress={totalCount > 0 ? Math.round((postedCount / totalCount) * 100) : 0} hint="معتمدة في دفاتر الحسابات" />
-        <Stat label="مسودات قيد المراجعة" value={String(draftCount)} tone="amber" icon={FileCheck2} hint="بانتظار الاعتماد والترحيل" />
+        <Stat label="إجمالي الفواتير" value={String(totalCount)} tone="indigo" icon={FileText} hint={overdueCount > 0 ? `⚠️ ${overdueCount} فاتورة متأخرة السداد` : 'سجلات الفوترة الإلكترونية'} />
+        <Stat label="فواتير معتمدة ومرحّلة" value={String(postedCount)} tone="green" icon={ShieldCheck} progress={totalCount > 0 ? Math.round((postedCount / totalCount) * 100) : 0} hint={`المسودات قيد المراجعة: ${draftCount}`} />
+        <Stat label="المحصّل الفعلي من العملاء" value={money(totalCollected)} tone="blue" icon={Wallet} progress={totalGross > 0 ? Math.min(100, Math.round((totalCollected / totalGross) * 100)) : 0} hint={`من إجمالي ${money(totalGross)} SAR`} />
         <Stat label="صافي المبيعات (مع الضريبة)" value={money(totalGross)} tone="cyan" icon={Wallet} hint={`ضريبة 15%: ${money(totalVat)}`} />
       </div>
 
@@ -297,9 +313,19 @@ export function InvoicesPage() {
 
       {/* Filters Bar */}
       <div className="card p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-1.5 text-xs text-slate-500 font-medium">
             <Filter className="size-4 text-slate-400" /> تصفية:
+          </div>
+          <div className="relative">
+            <Search className="pointer-events-none absolute start-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              className="input h-8 w-52 text-xs"
+              style={{ paddingInlineStart: '2rem' }}
+              placeholder="بحث بالرقم، العميل، أو الضريبي..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
           </div>
           <select
             className="input h-8 text-xs py-1 px-2.5 w-44"
@@ -317,10 +343,21 @@ export function InvoicesPage() {
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
           >
-            <option value="">جميع الحالات</option>
+            <option value="">كل حالات الاعتماد</option>
             <option value="DRAFT">مسودة</option>
             <option value="POSTED">مرحّلة ومعتمدة</option>
             <option value="CANCELLED">ملغاة</option>
+          </select>
+          <select
+            className="input h-8 text-xs py-1 px-2.5 w-36"
+            value={paymentFilter}
+            onChange={(e) => setPaymentFilter(e.target.value)}
+          >
+            <option value="">كل حالات التحصيل</option>
+            <option value="UNPAID">غير محصلة</option>
+            <option value="PARTIALLY_PAID">محصلة جزئياً</option>
+            <option value="PAID">محصلة بالكامل</option>
+            <option value="OVERDUE">متأخرة السداد ⚠️</option>
           </select>
         </div>
         <div className="text-xs text-slate-500 font-mono">
@@ -356,6 +393,7 @@ export function InvoicesPage() {
                   <th>قبل الضريبة</th>
                   <th>ضريبة 15%</th>
                   <th>الإجمالي شامل الضريبة</th>
+                  <th>التحصيل والاستحقاق</th>
                   <th>القيد الآلي</th>
                   <th>الزكاة ZATCA</th>
                   <th>الحالة</th>
@@ -365,6 +403,15 @@ export function InvoicesPage() {
               <tbody>
                 {list.map((inv) => {
                   const isCredit = inv.invoiceType === 'CREDIT_NOTE';
+                  const paid = Number(inv.paidAmount || 0);
+                  const total = Number(inv.totalAmount || 0);
+                  const remaining = Math.max(0, total - paid);
+                  const isOverdue =
+                    inv.status === 'POSTED' &&
+                    !isCredit &&
+                    remaining > 0.01 &&
+                    Boolean(inv.dueDate && String(inv.dueDate).slice(0, 10) < today());
+                  const canCollect = inv.status === 'POSTED' && !isCredit && remaining > 0.01;
                   return (
                     <tr key={inv.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
                       <td className="font-mono font-medium">
@@ -406,12 +453,24 @@ export function InvoicesPage() {
                         {isCredit ? `-${money(inv.totalAmount)}` : money(inv.totalAmount)}
                       </td>
                       <td>
+                        {isCredit ? (
+                          <span className="text-[11px] text-slate-400">—</span>
+                        ) : (
+                          <div className="space-y-0.5 text-[11px]">
+                            <Badge color={inv.paymentStatus === 'PAID' ? 'green' : inv.paymentStatus === 'PARTIALLY_PAID' ? 'amber' : isOverdue ? 'red' : 'slate'}>
+                              {inv.paymentStatus === 'PAID' ? 'محصلة بالكامل' : inv.paymentStatus === 'PARTIALLY_PAID' ? `محصل ${money(paid)}` : isOverdue ? 'متأخرة ⚠️' : 'غير محصلة'}
+                            </Badge>
+                            {inv.dueDate && <div className="font-mono text-[10px] text-slate-400">استحقاق: {String(inv.dueDate).slice(0, 10)}</div>}
+                          </div>
+                        )}
+                      </td>
+                      <td>
                         {inv.journalEntryId ? (
                           <JournalLinkBadge entryId={inv.journalEntryId} entryNo={inv.journalEntryNo} compact />
                         ) : inv.status === 'POSTED' ? (
                           <button
                             type="button"
-                            onClick={() => doRepair(inv.id)}
+                            onClick={() => setRepairTargetId(inv.id)}
                             className="text-[11px] font-bold text-amber-600 hover:underline cursor-pointer"
                           >
                             توليد القيد ⚡
@@ -450,10 +509,50 @@ export function InvoicesPage() {
                             onClick={() => navigate(`/sal/invoices/${inv.id}`)}
                           />
                           <ActionButton
+                            variant="preview"
+                            title="معاينة ملكية A4 قبل الطباعة"
+                            onClick={() =>
+                              ExportEngine.openDetailPreview({
+                                title: `فاتورة ضريبية ${inv.invoiceNo}`,
+                                subtitle: `${inv.clientName || 'العميل'} — ${inv.projectName || 'خدمات عامة'}`,
+                                filename: `invoice-${inv.invoiceNo}`,
+                                docNo: inv.invoiceNo,
+                                docDate: inv.issueDate,
+                                currency: inv.currencyCode || 'SAR',
+                                statusLabel: inv.status === 'POSTED' ? 'مرحّلة ومعتمدة' : inv.status === 'CANCELLED' ? 'ملغاة' : 'مسودة',
+                                statusTone: inv.status === 'POSTED' ? 'green' : inv.status === 'CANCELLED' ? 'red' : 'amber',
+                                kpis: [
+                                  { label: 'قبل الضريبة', value: `${money(inv.subtotal)} ${inv.currencyCode || 'SAR'}`, tone: 'navy' },
+                                  { label: 'ضريبة 15%', value: `${money(inv.vatAmount)} ${inv.currencyCode || 'SAR'}`, tone: 'amber' },
+                                  { label: 'الإجمالي شامل الضريبة', value: `${money(inv.totalAmount)} ${inv.currencyCode || 'SAR'}`, tone: 'emerald' },
+                                ],
+                                metaFields: [
+                                  { label: 'رقم الفاتورة', value: inv.invoiceNo },
+                                  { label: 'العميل', value: inv.clientName || '—' },
+                                  { label: 'الرقم الضريبي للعميل', value: inv.clientVatNumber || '—' },
+                                  { label: 'المشروع', value: inv.projectName || '—' },
+                                  { label: 'تاريخ الاستحقاق', value: inv.dueDate || '—' },
+                                  { label: 'المحصّل', value: `${money(paid)} / ${money(total)}` },
+                                ],
+                                totalAmountForTafqeet: total,
+                              })
+                            }
+                          />
+                          <ActionButton
                             variant="print"
                             title="طباعة الفاتورة الضريبية"
                             onClick={() => window.open(`#/sal/invoices/${inv.id}?print=true`, '_blank')}
                           />
+                          {canCollect && (
+                            <button
+                              type="button"
+                              className="btn-secondary h-8 px-2.5 text-xs text-emerald-700 hover:bg-emerald-50 rounded-xl font-bold flex items-center gap-1"
+                              onClick={() => setPayTargetInv(inv)}
+                              title="تسجيل تحصيل دفعة نقدية أو بنكية من العميل"
+                            >
+                              <Wallet className="size-3" /> تحصيل
+                            </button>
+                          )}
                           {inv.status === 'DRAFT' && (
                             <ActionButton
                               variant="edit"
@@ -463,8 +562,9 @@ export function InvoicesPage() {
                           )}
                           {inv.status === 'DRAFT' && (
                             <button
+                              type="button"
                               className="btn-primary h-8 px-2.5 text-xs flex items-center gap-1 shadow-xs rounded-xl"
-                              onClick={() => doPost(inv.id)}
+                              onClick={() => setPostTargetId(inv.id)}
                               title="ترحيل واعتماد الزكاة ZATCA"
                             >
                               <Send className="size-3" /> ترحيل
@@ -472,8 +572,9 @@ export function InvoicesPage() {
                           )}
                           {inv.status === 'POSTED' && !inv.journalEntryId && (
                             <button
+                              type="button"
                               className="btn-secondary h-8 px-2.5 text-xs text-amber-700 hover:text-amber-800 rounded-xl"
-                              onClick={() => doRepair(inv.id)}
+                              onClick={() => setRepairTargetId(inv.id)}
                               title="الفاتورة مرحّلة بلا قيد محاسبي: توليد القيد الآن"
                             >
                               توليد القيد
@@ -524,6 +625,45 @@ export function InvoicesPage() {
         onClose={() => setCancelTargetId(null)}
         onConfirm={doCancel}
       />
+
+      {/* Post Invoice Confirm */}
+      <ConfirmDialog
+        open={!!postTargetId}
+        title="ترحيل واعتماد الفاتورة الضريبية"
+        message="هل تريد ترحيل هذه الفاتورة الضريبية وتوليد قيدها المحاسبي المزدوج وإصدار رمز الاستجابة السريعة (ZATCA)؟"
+        confirmText="ترحيل وتوليد القيد"
+        onClose={() => setPostTargetId(null)}
+        onConfirm={confirmPost}
+      />
+
+      {/* Repair Missing Journal Confirm */}
+      <ConfirmDialog
+        open={!!repairTargetId}
+        title="توليد القيد المحاسبي للفاتورة"
+        message="هذه الفاتورة مرحّلة بدون قيد يومية؛ هل تريد توليد قيدها المحاسبي الآن لضمان ظهور إيراداتها وضريبتها في القوائم؟"
+        confirmText="توليد القيد الآن"
+        onClose={() => setRepairTargetId(null)}
+        onConfirm={confirmRepair}
+      />
+
+      {/* Direct Receipt Collection Modal */}
+      {payTargetInv && (
+        <TreasuryPaymentModal
+          open={!!payTargetInv}
+          mode="RECEIPT"
+          invoiceId={payTargetInv.id}
+          invoiceNo={payTargetInv.invoiceNo}
+          partyName={payTargetInv.clientName || 'العميل'}
+          totalAmount={Number(payTargetInv.totalAmount || 0)}
+          paidAmount={Number(payTargetInv.paidAmount || 0)}
+          currencyCode={payTargetInv.currencyCode || 'SAR'}
+          onClose={() => setPayTargetInv(null)}
+          onSuccess={() => {
+            setPayTargetInv(null);
+            qc.invalidateQueries({ queryKey: ['/invoices'] });
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -772,6 +912,7 @@ function CreateInvoiceModal({
   const toast = useToast();
   const [clientId, setClientId] = useState('');
   const [projectId, setProjectId] = useState('');
+  const [costCenterId, setCostCenterId] = useState('');
   const [periodId, setPeriodId] = useState('');
   const [invoiceType, setInvoiceType] = useState<'TAX_INVOICE' | 'SIMPLIFIED'>('TAX_INVOICE');
   const [issueDate, setIssueDate] = useState(new Date().toISOString().slice(0, 10));
@@ -813,6 +954,13 @@ function CreateInvoiceModal({
     queryFn: () => api.get<Page<any>>('/employees', { pageSize: 200 }),
   });
 
+  const costCentersQ = useQuery({
+    queryKey: ['ref', '/cost-centers', undefined],
+    enabled: open,
+    staleTime: 5 * 60 * 1000,
+    queryFn: () => api.get<Page<any>>('/cost-centers', { pageSize: 200 }),
+  });
+
   const clientList = useMemo(
     () => (Array.isArray(clients.data) ? clients.data : (clients.data?.data ?? [])),
     [clients.data]
@@ -824,6 +972,14 @@ function CreateInvoiceModal({
   const employeeList = useMemo(
     () => (Array.isArray(employees.data) ? employees.data : (employees.data?.data ?? [])),
     [employees.data]
+  );
+  const costCenterOptions = useMemo(
+    () =>
+      (Array.isArray(costCentersQ.data) ? costCentersQ.data : (costCentersQ.data?.data ?? [])).map((cc: any) => ({
+        value: cc.id,
+        label: `${cc.code} — ${cc.nameAr}`,
+      })),
+    [costCentersQ.data]
   );
 
   const clientOptions = useMemo(
@@ -956,6 +1112,7 @@ function CreateInvoiceModal({
         invoiceSubType: 'STANDARD',
         clientId,
         projectId: projectId || undefined,
+        costCenterId: costCenterId || undefined,
         fiscalPeriodId: periodId,
         issueDate,
         dueDate: dueDate || undefined,
@@ -1091,7 +1248,16 @@ function CreateInvoiceModal({
             </Field>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-1">
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-3 pt-1">
+            <Field label="مركز التكلفة (التحليل المالي)">
+              <SearchableSelect
+                options={costCenterOptions}
+                loading={costCentersQ.isLoading}
+                value={costCenterId}
+                onChange={setCostCenterId}
+                placeholder="تلقائي من المشروع"
+              />
+            </Field>
             <Field label="نوع الفاتورة الضريبية" required>
               <SearchableSelect
                 clearable={false}

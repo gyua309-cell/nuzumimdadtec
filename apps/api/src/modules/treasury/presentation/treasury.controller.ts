@@ -126,6 +126,12 @@ export class TreasuryController {
     return this.treasury.bounceCheque(activeCompanyId(), id, body);
   }
 
+  @Get('reconciliation-items')
+  @RequirePermission('acc.bank.view')
+  listReconciliationItems(@Query('bankAccountId') bankAccountId?: string) {
+    return this.treasury.listReconciliationItems(activeCompanyId(), bankAccountId);
+  }
+
   @Get('reconciliations')
   @RequirePermission('acc.bank.view')
   listReconciliations(@Query('bankAccountId') bankAccountId?: string) {

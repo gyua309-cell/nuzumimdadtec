@@ -314,4 +314,12 @@ Object.assign(AUDIT_ACTION, {
   ZATCA_ONBOARD: 'تهيئة وربط هيئة الزكاة (ZATCA)',
   ZATCA_SETTINGS_UPDATE: 'تحديث إعدادات هيئة الزكاة',
   ZATCA_TRANSMIT: 'إرسال فاتورة إلى هيئة الزكاة',
+  RECORD_ATTENDANCE: 'تسجيل حركة حضور / انصراف',
+  DELETE_ATTENDANCE: 'حذف سجل حضور',
+  TRANSFER_ASSET_CUSTODY: 'نقل عهدة أصل ومركز تكلفة',
+  ADD_ASSET_MAINTENANCE: 'تسجيل صيانة وفحص أصل',
+  DELETE_ASSET_MAINTENANCE: 'حذف سجل صيانة أصل',
+  UPDATE_CUSTODY: 'تعديل بيانات عهدة نقدية',
+  CANCEL_CUSTODY: 'إلغاء عهدة نقدية وعكس القيد',
+  DELETE_CUSTODY: 'حذف مسودة عهدة نقدية',
 });

@@ -1098,6 +1098,55 @@ export function listBankReconciliations(bankAccountId?: string): any[] {
   return bankAccountId ? list.filter((r) => r.bankAccountId === bankAccountId) : list;
 }
 
+export function getBankReconciliationCandidates(bankAccountId?: string): any {
+  const accounts = getEnrichedTreasuryAccounts();
+  const ba = bankAccountId ? accounts.find((b) => b.id === bankAccountId || b.code === bankAccountId) : accounts[0];
+  if (!ba) return { bankAccount: null, bookBalance: 0, clearedIds: [], items: [], unreconciledCount: 0 };
+
+  const recs = getEntityList<any>('bank_reconciliations', []).filter((r) => r.bankAccountId === ba.id);
+  const reconciledLineIds = new Set<string>();
+  for (const r of recs) {
+    for (const lid of (Array.isArray(r.clearedLineIds) ? r.clearedLineIds : [])) {
+      reconciledLineIds.add(String(lid));
+    }
+  }
+
+  const jes = getEntityList<any>('journal_entries', []).filter((j) => j.status === 'POSTED');
+  const items: any[] = [];
+  for (const je of jes) {
+    for (let idx = 0; idx < (je.lines || []).length; idx++) {
+      const l = je.lines[idx];
+      const matchesGl = (ba.glAccountId && l.accountId === ba.glAccountId) || (ba.glAccountCode && l.accountCode === ba.glAccountCode);
+      if (!matchesGl) continue;
+      const lineId = l.id || `${je.id}#${idx}`;
+      const debit = round2(Number(l.debitBase || 0));
+      const credit = round2(Number(l.creditBase || 0));
+      items.push({
+        lineId,
+        journalEntryId: je.id,
+        entryNo: je.entryNo,
+        entryDate: String(je.entryDate || '').slice(0, 10),
+        reference: je.reference || je.entryNo,
+        description: l.description || je.description || 'حركة مالية',
+        sourceModule: je.sourceModule || 'ACC',
+        debit,
+        credit,
+        netAmount: round2(debit - credit),
+        reconciled: reconciledLineIds.has(lineId),
+      });
+    }
+  }
+  items.sort((a, b) => (b.entryDate || '').localeCompare(a.entryDate || ''));
+  return {
+    bankAccount: ba,
+    bookBalance: round2(Number(ba.balance || 0)),
+    clearedIds: Array.from(reconciledLineIds),
+    items,
+    unreconciledCount: items.filter((i) => !i.reconciled).length,
+    reconciledCount: items.filter((i) => i.reconciled).length,
+  };
+}
+
 export function reconcileBankAccount(body: any): any {
   const accounts = getEnrichedTreasuryAccounts();
   const ba = accounts.find((b) => b.id === body?.bankAccountId);
@@ -1132,19 +1181,22 @@ export function reconcileBankAccount(body: any): any {
   const bookBalance = round2(Number(updatedBa.balance || 0));
   const difference = round2(statementBalance - bookBalance);
 
+  const clearedLineIds = Array.isArray(body?.clearedLineIds) ? body.clearedLineIds.map(String) : [];
   const rec = saveEntityItem('bank_reconciliations', {
     id: uid('brec'),
     bankAccountId: ba.id,
     bankAccountName: ba.name,
+    currencyCode: ba.currencyCode || 'SAR',
     statementDate,
     statementBalance: statementBalance.toFixed(2),
     bookBalance: bookBalance.toFixed(2),
     clearedBalance: bookBalance.toFixed(2),
     difference: difference.toFixed(2),
     bankCharges: bankCharges.toFixed(2),
+    clearedLineIds,
     adjustmentJournalEntryId: adjJe?.id || null,
     adjustmentJournalEntryNo: adjJe?.entryNo || null,
-    status: 'RECONCILED',
+    status: Math.abs(difference) < 0.01 ? 'RECONCILED' : 'RECONCILED_WITH_VARIANCE',
     notes: body?.notes || `تسوية كشف حساب ${ba.name}`,
     createdAt: new Date().toISOString(),
   });

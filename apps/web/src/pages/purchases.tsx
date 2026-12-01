@@ -17,7 +17,7 @@ import { SearchableSelect } from '../components/SearchableSelect';
 import { TreasuryPaymentModal } from '../components/TreasuryPaymentModal';
 import { JournalLinkBadge } from '../components/JournalPreviewPill';
 import {
-  ActionButton, ActionGroup, AddButton, Badge, Drawer, EmptyState, ErrorState, Field, FormSection, Loading, Modal, PageHeader,
+  ActionButton, ActionGroup, AddButton, Badge, ConfirmDialog, Drawer, EmptyState, ErrorState, Field, FormSection, Loading, Modal, PageHeader,
   ReasonDialog, Stat, useToast,
 } from '../components/ui';
 
@@ -484,12 +484,23 @@ export function PurchaseInvoicesPage() {
 
   const [typeFilter, setTypeFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [paymentFilter, setPaymentFilter] = useState('');
+  const [search, setSearch] = useState('');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
+  const [postTargetId, setPostTargetId] = useState<string | null>(null);
+  const [payTargetInv, setPayTargetInv] = useState<any | null>(null);
 
   const invoices = useQuery({
-    queryKey: ['/purchase-invoices', typeFilter, statusFilter],
-    queryFn: () => api.get<Page<any>>('/purchase-invoices', { type: typeFilter || undefined, status: statusFilter || undefined, pageSize: 100 }),
+    queryKey: ['/purchase-invoices', typeFilter, statusFilter, paymentFilter, search],
+    queryFn: () =>
+      api.get<Page<any>>('/purchase-invoices', {
+        type: typeFilter || undefined,
+        status: statusFilter || undefined,
+        paymentStatus: paymentFilter || undefined,
+        search: search || undefined,
+        pageSize: 100,
+      }),
   });
 
   const list = Array.isArray(invoices.data) ? invoices.data : (invoices.data?.data ?? []);
@@ -498,11 +509,12 @@ export function PurchaseInvoicesPage() {
   const totalAmountSum = list.reduce((acc, i) => acc + (parseFloat(i.totalAmount) || 0), 0);
   const totalVatSum = list.reduce((acc, i) => acc + (parseFloat(i.vatAmount) || 0), 0);
 
-  const doPost = async (id: string) => {
-    if (!confirm('ترحيل فاتورة المشتريات وتوليد القيد المحاسبي المزدوج آلياً في دفتر الأستاذ العام؟')) return;
+  const confirmPost = async () => {
+    if (!postTargetId) return;
     try {
-      await api.post(`/purchase-invoices/${id}/post`);
+      await api.post(`/purchase-invoices/${postTargetId}/post`);
       toast.success('تم ترحيل الفاتورة وتوليد القيد المحاسبي آلياً بنجاح');
+      setPostTargetId(null);
       qc.invalidateQueries({ queryKey: ['/purchase-invoices'] });
     } catch (e) {
       toast.error(e);
@@ -628,9 +640,19 @@ export function PurchaseInvoicesPage() {
 
       {/* Filters Bar */}
       <div className="card p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="flex items-center gap-1.5 text-xs text-slate-500 font-medium">
             <Filter className="size-4 text-slate-400" /> تصفية:
+          </div>
+          <div className="relative">
+            <Search className="pointer-events-none absolute start-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              className="input h-8 w-52 text-xs"
+              style={{ paddingInlineStart: '2rem' }}
+              placeholder="بحث بالرقم، المورد، أو المشروع..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
           </div>
           <select className="input h-8 text-xs py-1 px-2.5 w-44" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
             <option value="">جميع الأنواع</option>
@@ -639,10 +661,17 @@ export function PurchaseInvoicesPage() {
             <option value="DEBIT_NOTE">إشعار مدين (مردودات)</option>
           </select>
           <select className="input h-8 text-xs py-1 px-2.5 w-36" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-            <option value="">جميع الحالات</option>
+            <option value="">كل حالات الترحيل</option>
             <option value="DRAFT">مسودة</option>
             <option value="POSTED">مرحّلة ومعتمدة</option>
             <option value="CANCELLED">ملغاة</option>
+          </select>
+          <select className="input h-8 text-xs py-1 px-2.5 w-36" value={paymentFilter} onChange={(e) => setPaymentFilter(e.target.value)}>
+            <option value="">كل حالات السداد</option>
+            <option value="UNPAID">غير مسددة</option>
+            <option value="PARTIALLY_PAID">مسددة جزئياً</option>
+            <option value="PAID">مسددة بالكامل</option>
+            <option value="OVERDUE">مستحقة متأخرة ⚠️</option>
           </select>
         </div>
         <div className="text-xs text-slate-500 font-mono">
@@ -678,6 +707,7 @@ export function PurchaseInvoicesPage() {
                   <th>قبل الضريبة</th>
                   <th>ضريبة 15%</th>
                   <th>الإجمالي شامل الضريبة</th>
+                  <th>السداد والاستحقاق</th>
                   <th>القيد المحاسبي المتولد آلياً</th>
                   <th>الحالة</th>
                   <th className="text-end">الإجراءات</th>
@@ -686,6 +716,15 @@ export function PurchaseInvoicesPage() {
               <tbody>
                 {list.map((inv) => {
                   const isDebit = inv.invoiceType === 'DEBIT_NOTE';
+                  const paid = Number(inv.paidAmount || 0);
+                  const total = Number(inv.totalAmount || 0);
+                  const remaining = Math.max(0, total - paid);
+                  const isOverdue =
+                    inv.status === 'POSTED' &&
+                    !isDebit &&
+                    remaining > 0.01 &&
+                    Boolean(inv.dueDate && String(inv.dueDate).slice(0, 10) < today());
+                  const canPay = inv.status === 'POSTED' && !isDebit && remaining > 0.01;
                   return (
                     <tr key={inv.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
                       <td className="font-mono font-bold">
@@ -718,6 +757,18 @@ export function PurchaseInvoicesPage() {
                         {isDebit ? `-${money(inv.totalAmount)}` : money(inv.totalAmount)}
                       </td>
                       <td>
+                        {isDebit ? (
+                          <span className="text-slate-400">—</span>
+                        ) : (
+                          <div className="space-y-0.5 text-[11px]">
+                            <Badge color={inv.paymentStatus === 'PAID' ? 'green' : inv.paymentStatus === 'PARTIALLY_PAID' ? 'amber' : isOverdue ? 'red' : 'slate'}>
+                              {inv.paymentStatus === 'PAID' ? 'مسددة بالكامل' : inv.paymentStatus === 'PARTIALLY_PAID' ? `مسدد ${money(paid)}` : isOverdue ? 'متأخرة ⚠️' : 'غير مسددة'}
+                            </Badge>
+                            {inv.dueDate && <div className="font-mono text-[10px] text-slate-400">استحقاق: {String(inv.dueDate).slice(0, 10)}</div>}
+                          </div>
+                        )}
+                      </td>
+                      <td>
                         {inv.journalEntryId ? (
                           <JournalLinkBadge entryId={inv.journalEntryId} entryNo={inv.journalEntryNo} compact />
                         ) : (
@@ -730,33 +781,69 @@ export function PurchaseInvoicesPage() {
                         </Badge>
                       </td>
                       <td className="text-end">
-                        <div className="flex items-center justify-end gap-1">
-                          <button
-                            className="btn-ghost h-7 px-2 text-xs"
-                            onClick={() => navigate(`/pur/invoices/${inv.id}`)}
+                        <ActionGroup className="justify-end">
+                          <ActionButton
+                            variant="view"
                             title="عرض التفاصيل والسند"
-                          >
-                            عرض
-                          </button>
+                            onClick={() => navigate(`/pur/invoices/${inv.id}`)}
+                          />
+                          <ActionButton
+                            variant="preview"
+                            title="معاينة A4 قبل الطباعة"
+                            onClick={() =>
+                              ExportEngine.openDetailPreview({
+                                title: `فاتورة مشتريات ${inv.invoiceNo}`,
+                                subtitle: `${inv.vendorName || 'المورد'} — ${inv.projectName || 'مصروف عام'}`,
+                                filename: `purchase-${inv.invoiceNo}`,
+                                docNo: inv.invoiceNo,
+                                docDate: inv.issueDate,
+                                currency: inv.currencyCode || 'SAR',
+                                statusLabel: inv.status === 'POSTED' ? 'مرحّلة بالدفاتر' : inv.status === 'CANCELLED' ? 'ملغاة' : 'مسودة',
+                                statusTone: inv.status === 'POSTED' ? 'green' : inv.status === 'CANCELLED' ? 'red' : 'amber',
+                                kpis: [
+                                  { label: 'قبل الضريبة', value: `${money(inv.subtotal)} ${inv.currencyCode || 'SAR'}`, tone: 'navy' },
+                                  { label: 'ضريبة 15%', value: `${money(inv.vatAmount)} ${inv.currencyCode || 'SAR'}`, tone: 'amber' },
+                                  { label: 'الإجمالي', value: `${money(inv.totalAmount)} ${inv.currencyCode || 'SAR'}`, tone: 'indigo' },
+                                ],
+                                metaFields: [
+                                  { label: 'رقم الفاتورة الداخلي', value: inv.invoiceNo },
+                                  { label: 'فاتورة المورد', value: inv.vendorInvoiceNo || '—' },
+                                  { label: 'المورد', value: inv.vendorName || '—' },
+                                  { label: 'المشروع', value: inv.projectName || '—' },
+                                  { label: 'المسدد', value: `${money(paid)} / ${money(total)}` },
+                                ],
+                                totalAmountForTafqeet: total,
+                              })
+                            }
+                          />
+                          {canPay && (
+                            <button
+                              type="button"
+                              className="btn-secondary h-7 px-2 text-xs text-blue-700 hover:bg-blue-50 font-bold flex items-center gap-1"
+                              onClick={() => setPayTargetInv(inv)}
+                              title="سداد للمورد من البنك أو الخزينة"
+                            >
+                              <Wallet className="size-3" /> سداد
+                            </button>
+                          )}
                           {inv.status === 'DRAFT' && (
                             <button
+                              type="button"
                               className="btn-ghost h-7 px-2 text-xs text-emerald-600 hover:text-emerald-700 font-semibold"
-                              onClick={() => doPost(inv.id)}
+                              onClick={() => setPostTargetId(inv.id)}
                               title="ترحيل الفاتورة وتوليد القيد المحاسبي"
                             >
                               ترحيل آلي
                             </button>
                           )}
                           {inv.status !== 'CANCELLED' && (
-                            <button
-                              className="btn-ghost h-7 px-2 text-xs text-rose-600 hover:text-rose-700"
-                              onClick={() => setCancelTargetId(inv.id)}
+                            <ActionButton
+                              variant="delete"
                               title="إلغاء الفاتورة وعكس القيد"
-                            >
-                              إلغاء
-                            </button>
+                              onClick={() => setCancelTargetId(inv.id)}
+                            />
                           )}
-                        </div>
+                        </ActionGroup>
                       </td>
                     </tr>
                   );
@@ -794,6 +881,33 @@ export function PurchaseInvoicesPage() {
           }
         }}
       />
+
+      <ConfirmDialog
+        open={!!postTargetId}
+        title="ترحيل فاتورة المشتريات والمصروفات"
+        message="هل تريد ترحيل فاتورة المشتريات وتوليد القيد المحاسبي المزدوج آلياً في دفتر الأستاذ العام؟"
+        confirmText="ترحيل وتوليد القيد"
+        onClose={() => setPostTargetId(null)}
+        onConfirm={confirmPost}
+      />
+
+      {payTargetInv && (
+        <TreasuryPaymentModal
+          open={!!payTargetInv}
+          mode="PAYMENT"
+          invoiceId={payTargetInv.id}
+          invoiceNo={payTargetInv.invoiceNo}
+          partyName={payTargetInv.vendorName || 'المورد'}
+          totalAmount={Number(payTargetInv.totalAmount || 0)}
+          paidAmount={Number(payTargetInv.paidAmount || 0)}
+          currencyCode={payTargetInv.currencyCode || 'SAR'}
+          onClose={() => setPayTargetInv(null)}
+          onSuccess={() => {
+            setPayTargetInv(null);
+            qc.invalidateQueries({ queryKey: ['/purchase-invoices'] });
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -810,6 +924,7 @@ function CreatePurchaseInvoiceModal({ open, onClose, onSuccess }: { open: boolea
   const toast = useToast();
   const [vendorId, setVendorId] = useState('');
   const [projectId, setProjectId] = useState('');
+  const [costCenterId, setCostCenterId] = useState('');
   const [periodId, setPeriodId] = useState('');
   const [vendorInvoiceNo, setVendorInvoiceNo] = useState('');
   const [issueDate, setIssueDate] = useState(today());
@@ -837,6 +952,12 @@ function CreatePurchaseInvoiceModal({ open, onClose, onSuccess }: { open: boolea
     staleTime: 5 * 60 * 1000,
     queryFn: () => api.get<Page<any>>('/accounts', { pageSize: 200 }),
   });
+  const costCentersQ = useQuery({
+    queryKey: ['ref', '/cost-centers', undefined],
+    enabled: open,
+    staleTime: 5 * 60 * 1000,
+    queryFn: () => api.get<Page<any>>('/cost-centers', { pageSize: 200 }),
+  });
 
   const vendorOptions = useMemo(() => {
     const list = Array.isArray(vendors.data) ? vendors.data : (vendors.data?.data ?? []);
@@ -847,6 +968,15 @@ function CreatePurchaseInvoiceModal({ open, onClose, onSuccess }: { open: boolea
     const list = Array.isArray(projects.data) ? projects.data : (projects.data?.data ?? []);
     return list.map((p: any) => ({ value: p.id, label: `${p.code} — ${p.nameAr}` }));
   }, [projects.data]);
+
+  const costCenterOptions = useMemo(
+    () =>
+      (Array.isArray(costCentersQ.data) ? costCentersQ.data : (costCentersQ.data?.data ?? [])).map((cc: any) => ({
+        value: cc.id,
+        label: `${cc.code} — ${cc.nameAr}`,
+      })),
+    [costCentersQ.data]
+  );
 
   const expenseAccounts = useMemo(
     () =>
@@ -927,6 +1057,7 @@ function CreatePurchaseInvoiceModal({ open, onClose, onSuccess }: { open: boolea
       const res: any = await api.post('/purchase-invoices', {
         vendorId,
         projectId: projectId || undefined,
+        costCenterId: costCenterId || undefined,
         fiscalPeriodId: periodId,
         vendorInvoiceNo: vendorInvoiceNo || undefined,
         issueDate,
@@ -1013,6 +1144,15 @@ function CreatePurchaseInvoiceModal({ open, onClose, onSuccess }: { open: boolea
               value={projectId}
               onChange={setProjectId}
               placeholder="مصروف عام (بدون مشروع)"
+            />
+          </Field>
+          <Field label="مركز التكلفة (التحليل المالي)">
+            <SearchableSelect
+              options={costCenterOptions}
+              loading={costCentersQ.isLoading}
+              value={costCenterId}
+              onChange={setCostCenterId}
+              placeholder="تلقائي من المشروع"
             />
           </Field>
           <Field label="الفترة المالية المحاسبية" required>

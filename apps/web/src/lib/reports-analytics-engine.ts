@@ -247,11 +247,22 @@ export function buildLocalCostCenterHierarchyReport(
     const marginPct = rolled.rev > 0.005 ? ((rNet / rolled.rev) * 100).toFixed(1) : '0.0';
     const sharePct = grandTotalCost > 0.005 ? ((rTotCost / grandTotalCost) * 100).toFixed(1) : '0.0';
     const prev = previousCenters?.get(meta.id);
+    const monthlyBudgetNum = Number(meta.monthlyBudget || 0);
+    const annualBudgetNum = Number(meta.annualBudget || 0);
+    const effectiveBudget = annualBudgetNum > 0 ? annualBudgetNum : (monthlyBudgetNum > 0 ? monthlyBudgetNum * 12 : 0);
+    const budgetVariance = effectiveBudget > 0 ? effectiveBudget - rTotCost : 0;
+    const budgetUtilizationPct = effectiveBudget > 0 ? Number(((rTotCost / effectiveBudget) * 100).toFixed(1)) : 0;
 
     return {
       ...meta,
       level,
       hasChildren,
+      monthlyBudget: monthlyBudgetNum.toFixed(2),
+      annualBudget: annualBudgetNum.toFixed(2),
+      effectiveBudget: effectiveBudget.toFixed(2),
+      budgetVariance: budgetVariance.toFixed(2),
+      budgetUtilizationPct,
+      isOverBudget: effectiveBudget > 0 && rTotCost > effectiveBudget,
       ownRevenue: own.rev.toFixed(2),
       ownDirectCost: own.cos.toFixed(2),
       ownOperatingExpense: own.opex.toFixed(2),

@@ -10,6 +10,7 @@ import {
   PieChart,
 } from 'lucide-react';
 import { api, getApiBaseUrl, getCustomApiUrl, resetApiOfflineCache, setCustomApiUrl } from '../lib/api';
+import { useRealtimeSyncState } from '../lib/realtime-sync';
 import { useAuth } from '../lib/auth';
 import { defaultAccountsList } from '../lib/fallback-engine';
 import { getEntityList } from '../lib/local-store';
@@ -386,6 +387,7 @@ export const NAV_GROUPS: NavGroup[] = [
         icon: Settings,
         color: 'zinc',
         items: [
+          { to: '/settings/sync', label: 'قاعدة البيانات اللحظية والمزامنة' },
           { to: '/settings/users', label: 'إدارة المستخدمين' },
           { to: '/settings/roles', label: 'الأدوار والصلاحيات' },
           { to: '/audit/security', label: 'سجل الأمان' },
@@ -693,6 +695,7 @@ export function AppShell({ children }: { children?: ReactNode }) {
   const qc = useQueryClient();
   const loc = useLocation();
   const navigate = useNavigate();
+  const realtimeSync = useRealtimeSyncState();
 
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('idham.sidebar.collapsed') === 'true');
   const [darkSidebarPref, setDarkSidebarPref] = useState(() => localStorage.getItem('idham.sidebar.theme') !== 'light');
@@ -1377,19 +1380,35 @@ export function AppShell({ children }: { children?: ReactNode }) {
             </select>
           </div>
 
-          {/* Cloud Database & Sync Status Pill */}
+          {/* Live Real-Time DB & Cloud Sync Status Pill */}
           <button
             type="button"
             onClick={() => setCloudModalOpen(true)}
             className={`hidden xl:flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border px-2.5 text-[11.5px] font-bold transition-all cursor-pointer shadow-2xs ${
-              isCloudConfigured
+              realtimeSync.supabaseConnected || realtimeSync.sseConnected || isCloudConfigured
                 ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/18'
-                : 'border-slate-200/95 bg-slate-100/75 text-slate-800 hover:bg-slate-200/70 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200 dark:hover:bg-slate-800'
+                : 'border-cyan-500/30 bg-cyan-500/10 text-cyan-900 dark:text-cyan-200 hover:bg-cyan-500/18'
             }`}
-            title="حالة اتصال قاعدة البيانات والسيرفر السحابي (اضغط لضبط السحابة والمزامنة الفورية)"
+            title="حالة قاعدة البيانات اللحظية والمزامنة الفورية — اضغط لإدارة السحابة والمزامنة"
           >
-            <span className={`size-2 shrink-0 rounded-full ${isCloudConfigured ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
-            <span className="whitespace-nowrap">{isCloudConfigured ? 'سحابي متصل' : 'محلي آمن'}</span>
+            <span
+              className={`size-2 shrink-0 rounded-full ${
+                realtimeSync.status === 'ERROR'
+                  ? 'bg-rose-500'
+                  : realtimeSync.status === 'SYNCING'
+                    ? 'bg-sky-500 animate-ping'
+                    : realtimeSync.supabaseConnected || realtimeSync.sseConnected || isCloudConfigured
+                      ? 'bg-emerald-500 animate-pulse'
+                      : 'bg-cyan-500 animate-pulse'
+              }`}
+            />
+            <span className="whitespace-nowrap">
+              {realtimeSync.supabaseConnected
+                ? 'سحابي لحظي ✓'
+                : realtimeSync.sseConnected || isCloudConfigured
+                  ? 'خادم لحظي ✓'
+                  : `لحظي (${realtimeSync.peerCount} نافذة)`}
+            </span>
             <Database className="size-3 shrink-0 opacity-75" />
           </button>
 
@@ -1690,15 +1709,24 @@ export function AppShell({ children }: { children?: ReactNode }) {
               type="button"
               className="btn-ghost text-xs text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30"
               onClick={() => {
-                if (confirm('هل تريد إلغاء الرابط والعودة للوضع المحلي؟')) {
-                  setCustomApiUrl(null);
-                  window.location.reload();
-                }
+                setCustomApiUrl(null);
+                setCloudModalOpen(false);
+                window.location.reload();
               }}
             >
               إلغاء الرابط والعودة للوضع المحلي
             </button>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="btn-secondary text-xs"
+                onClick={() => {
+                  setCloudModalOpen(false);
+                  navigate('/settings/sync');
+                }}
+              >
+                مركز Supabase والمزامنة اللحظية
+              </button>
               <button type="button" className="btn-secondary" onClick={() => setCloudModalOpen(false)}>
                 إغلاق
               </button>

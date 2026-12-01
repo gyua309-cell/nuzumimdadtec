@@ -1850,14 +1850,24 @@ export function PayrollRunsPage() {
                     <td className="num font-medium">{money(l.grossBase)}</td>
                     <td className="num font-bold text-brand-600">{money(l.netPayableBase)}</td>
                     <td className="text-end">
-                      <button
-                        type="button"
-                        className="btn-ghost h-7 px-2 text-xs text-rose-600 hover:bg-rose-50 inline-flex items-center gap-1"
-                        title="طباعة وتصدير قسيمة راتب الموظف PDF"
-                        onClick={() => void ExportEngine.exportDetailPdf(buildEmployeePayslipDoc(detail.data, l))}
-                      >
-                        <FileText className="size-3.5" /> قسيمة PDF
-                      </button>
+                      <div className="inline-flex items-center gap-1 justify-end">
+                        <button
+                          type="button"
+                          className="btn-ghost h-7 px-2 text-xs text-indigo-600 hover:bg-indigo-50 inline-flex items-center gap-1"
+                          title="معاينة قسيمة الراتب A4 قبل الطباعة"
+                          onClick={() => ExportEngine.openDetailPreview(buildEmployeePayslipDoc(detail.data, l))}
+                        >
+                          <Eye className="size-3.5" /> معاينة
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost h-7 px-2 text-xs text-rose-600 hover:bg-rose-50 inline-flex items-center gap-1"
+                          title="طباعة وتصدير قسيمة راتب الموظف PDF"
+                          onClick={() => void ExportEngine.exportDetailPdf(buildEmployeePayslipDoc(detail.data, l))}
+                        >
+                          <FileText className="size-3.5" /> PDF
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}

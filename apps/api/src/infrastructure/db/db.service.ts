@@ -24,7 +24,12 @@ export type Queryable = Pick<PoolClient, 'query'>;
 @Injectable()
 export class DbService implements OnModuleDestroy {
   private readonly logger = new Logger(DbService.name);
+  private static afterCommitListener: ((info: { companyId?: string; reason?: string }) => void) | null = null;
   readonly pool: Pool;
+
+  static setAfterCommitListener(fn: ((info: { companyId?: string; reason?: string }) => void) | null): void {
+    DbService.afterCommitListener = fn;
+  }
 
   constructor() {
     const connStr = process.env.IDHAM_DB_URL_OVERRIDE ?? env().DATABASE_URL;
@@ -105,6 +110,14 @@ export class DbService implements OnModuleDestroy {
       );
       const result = await txContext.run(state, work);
       await client.query('COMMIT');
+      try {
+        DbService.afterCommitListener?.({
+          companyId: opts.companyId ?? ctx?.companyId ?? '',
+          reason: opts.reason,
+        });
+      } catch {
+        // never break committed tx for realtime notification
+      }
       for (const fn of state.afterCommit) {
         try {
           await fn();

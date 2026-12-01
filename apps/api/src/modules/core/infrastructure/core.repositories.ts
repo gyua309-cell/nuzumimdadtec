@@ -22,9 +22,16 @@ export const COST_CENTERS: CrudConfig = {
   table: 'core.cost_centers',
   columns: {
     id: 'id', parentId: 'parent_id', code: 'code', nameAr: 'name_ar', nameEn: 'name_en', ccType: 'cc_type',
-    isPosting: 'is_posting', isActive: 'is_active', ...audit,
+    isPosting: 'is_posting', isActive: 'is_active',
+    monthlyBudget: 'monthly_budget', annualBudget: 'annual_budget',
+    managerEmployeeId: 'manager_employee_id', linkedDepartmentId: 'linked_department_id',
+    linkedProjectId: 'linked_project_id', notes: 'notes',
+    ...audit,
   },
-  writable: ['parentId', 'code', 'nameAr', 'nameEn', 'ccType', 'isPosting', 'isActive'],
+  writable: [
+    'parentId', 'code', 'nameAr', 'nameEn', 'ccType', 'isPosting', 'isActive',
+    'monthlyBudget', 'annualBudget', 'managerEmployeeId', 'linkedDepartmentId', 'linkedProjectId', 'notes',
+  ],
   searchColumns: ['code', 'name_ar', 'name_en'],
   sortable: { code: 't.code', nameAr: 't.name_ar' },
   defaultSort: 't.code ASC',
@@ -100,6 +107,12 @@ export const CostCenterCreate = z.object({
   ccType: z.enum(['DIRECT', 'INDIRECT', 'ADMIN']).default('DIRECT'),
   isPosting: z.boolean().optional(),
   isActive: z.boolean().optional(),
+  monthlyBudget: z.union([z.string(), z.number()]).transform(String).optional(),
+  annualBudget: z.union([z.string(), z.number()]).transform(String).optional(),
+  managerEmployeeId: optUuid,
+  linkedDepartmentId: optUuid,
+  linkedProjectId: optUuid,
+  notes: optText,
 });
 export const CostCenterUpdate = CostCenterCreate.partial();
 

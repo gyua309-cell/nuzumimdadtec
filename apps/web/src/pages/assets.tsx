@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, BarChart3, CheckCircle2, Download, Laptop, PieChart, Play, Printer, Search, Trash2, Upload, Wallet } from 'lucide-react';
+import { ArrowLeftRight, ArrowRight, BarChart3, CheckCircle2, Download, Laptop, PieChart, Play, Printer, QrCode, Search, ShieldAlert, Trash2, Upload, Wallet, Wrench } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import { api, Page } from '../lib/api';
 import { useBaseCurrency } from '../lib/auth';
 import { date, downloadCsv, money, today } from '../lib/format';
@@ -12,7 +13,7 @@ import { ExportMenu } from '../components/ExportMenu';
 import { ExportEngine } from '../engine/export-engine';
 import { FormModal, PeriodSelect, REF } from '../components/forms';
 import { JournalLinkBadge } from '../components/JournalPreviewPill';
-import { ActionButton, ActionGroup, AddButton, Badge, ConfirmDialog, EmptyState, ErrorState, Field, Loading, PageHeader, Pager, ReasonDialog, Stat, useToast } from '../components/ui';
+import { ActionButton, ActionGroup, AddButton, Badge, ConfirmDialog, EmptyState, ErrorState, Field, Loading, Modal, PageHeader, Pager, ReasonDialog, Stat, useToast } from '../components/ui';
 
 const AssetStatus = ({ s }: { s: string }) => <Badge color={ASSET_STATUS[s]?.color}>{ASSET_STATUS[s]?.label ?? s}</Badge>;
 
@@ -65,8 +66,56 @@ const assetFormFields: FieldDef[] = [
   { name: 'branchId', label: 'الفرع', type: 'ref', ref: REF.branch, section: 'الموقع والملاحظات', sectionCollapsible: true },
   { name: 'costCenterId', label: 'مركز التكلفة', type: 'ref', ref: REF.costCenter, section: 'الموقع والملاحظات' },
   { name: 'custodianEmployeeId', label: 'الموظف المستلم للعهدة (اختياري)', type: 'ref', ref: REF.employee, hint: 'عند تفعيل الأصل يُحمّل قسط الإهلاك الشهري على تكلفة الموظف', section: 'الموقع والملاحظات' },
+  { name: 'warrantyExpiryDate', label: 'تاريخ انتهاء الضمان', type: 'date', section: 'الموقع والملاحظات' },
   { name: 'notes', label: 'ملاحظات', type: 'textarea', section: 'الموقع والملاحظات' },
 ];
+
+function AssetQrModal({ asset, onClose, base }: { asset: any | null; onClose: () => void; base: string }) {
+  if (!asset) return null;
+  const payload = JSON.stringify({
+    erp: 'IDHAM',
+    id: asset.id,
+    assetNo: asset.assetNo,
+    name: asset.name,
+    serialNo: asset.serialNo || null,
+    custodian: asset.custodianName || null,
+  });
+  return (
+    <Modal
+      open={true}
+      onClose={onClose}
+      size="sm"
+      title={`بطاقة الجرد والباركود QR — ${asset.assetNo}`}
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <button type="button" className="btn-secondary text-xs" onClick={onClose}>إغلاق</button>
+          <button type="button" className="btn-primary text-xs flex items-center gap-1.5" onClick={() => window.print()}>
+            <Printer className="size-3.5" /> طباعة الملصق
+          </button>
+        </div>
+      }
+    >
+      <div className="flex flex-col items-center text-center gap-3 p-4 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+        <div className="text-[11px] font-black tracking-wider text-indigo-700 dark:text-indigo-300">IDHAM ERP — بطاقة أصل ثابت معتمدة</div>
+        <div className="p-3 rounded-xl bg-white border border-slate-200 shadow-sm">
+          <QRCodeSVG value={payload} size={156} level="M" includeMargin />
+        </div>
+        <div className="space-y-1">
+          <div className="font-mono text-base font-black text-slate-900 dark:text-white">{asset.assetNo}</div>
+          <div className="text-sm font-bold text-slate-800 dark:text-slate-100">{asset.name}</div>
+          {asset.serialNo && <div className="text-[11px] font-mono text-slate-500">S/N: {asset.serialNo}</div>}
+        </div>
+        <div className="w-full grid grid-cols-2 gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px]">
+          <div className="text-slate-500">العهدة: <span className="font-bold text-slate-800 dark:text-slate-200">{asset.custodianName || 'المستودع'}</span></div>
+          <div className="text-slate-500">التكلفة: <span className="font-mono font-bold text-slate-800 dark:text-slate-200">{money(asset.costBase)} {base}</span></div>
+          {asset.warrantyExpiryDate && (
+            <div className="col-span-2 text-slate-500">انتهاء الضمان: <span className="font-mono font-bold">{date(asset.warrantyExpiryDate)}</span></div>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
 
 export function AssetsPage() {
   const nav = useNavigate();
@@ -77,6 +126,9 @@ export function AssetsPage() {
   const [q, setQ] = useState('');
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
+  const [costCenterId, setCostCenterId] = useState('');
+  const [employeeId, setEmployeeId] = useState('');
+  const [qrAsset, setQrAsset] = useState<any | null>(null);
   const [creating, setCreating] = useState(false);
   const [importingOpen, setImportingOpen] = useState(false);
   const [delTarget, setDelTarget] = useState<any | null>(null);
@@ -85,7 +137,19 @@ export function AssetsPage() {
     const t = setTimeout(() => { setSearch(q); setPage(1); }, 300);
     return () => clearTimeout(t);
   }, [q]);
-  const list = useQuery({ queryKey: ['/assets', page, search, status], queryFn: () => api.get<Page<any>>('/assets', { page, pageSize: 50, q: search, status }) });
+  const list = useQuery({
+    queryKey: ['/assets', page, search, status, costCenterId, employeeId],
+    queryFn: () => api.get<Page<any>>('/assets', {
+      page,
+      pageSize: 50,
+      q: search,
+      status,
+      ...(costCenterId ? { costCenterId } : {}),
+      ...(employeeId ? { employeeId } : {}),
+    }),
+  });
+  const costCentersQ = useQuery({ queryKey: ['assets-cc-filter'], staleTime: 5 * 60 * 1000, queryFn: () => api.get<Page<any>>('/cost-centers', { pageSize: 200 }) });
+  const employeesQ = useQuery({ queryKey: ['assets-emp-filter'], staleTime: 5 * 60 * 1000, queryFn: () => api.get<Page<any>>('/employees', { pageSize: 200 }) });
 
   const assetItems = Array.isArray(list.data) ? list.data : (list.data?.data ?? []);
   const totalCost = assetItems.reduce((acc, a) => acc + (parseFloat(a.costBase) || 0), 0);
@@ -215,9 +279,21 @@ export function AssetsPage() {
               <Search className="absolute start-2.5 top-2.5 size-4 text-slate-400" />
               <input className="input ps-8 h-9 text-xs" placeholder="بحث بالرقم أو الاسم أو التسلسلي…" value={q} onChange={(e) => setQ(e.target.value)} />
             </div>
-            <select className="input w-44 h-9 text-xs" value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}>
+            <select className="input w-40 h-9 text-xs" value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}>
               <option value="">كل الحالات</option>
               {opts(ASSET_STATUS).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+            <select className="input w-48 h-9 text-xs" value={costCenterId} onChange={(e) => { setCostCenterId(e.target.value); setPage(1); }}>
+              <option value="">كل مراكز التكلفة</option>
+              {(Array.isArray(costCentersQ.data) ? costCentersQ.data : (costCentersQ.data?.data ?? [])).map((cc: any) => (
+                <option key={cc.id} value={cc.id}>{cc.code} — {cc.nameAr}</option>
+              ))}
+            </select>
+            <select className="input w-48 h-9 text-xs" value={employeeId} onChange={(e) => { setEmployeeId(e.target.value); setPage(1); }}>
+              <option value="">كل حاملي العهدة</option>
+              {(Array.isArray(employeesQ.data) ? employeesQ.data : (employeesQ.data?.data ?? [])).map((em: any) => (
+                <option key={em.id} value={em.id}>{em.code} — {em.fullNameAr}</option>
+              ))}
             </select>
           </div>
           {list.data?.meta && (
@@ -316,6 +392,14 @@ export function AssetsPage() {
                             title="تعديل وإدارة الأصل"
                             onClick={() => nav(`/assets/list/${a.id}`)}
                           />
+                          <button
+                            type="button"
+                            className="inline-flex size-7 items-center justify-center rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/40 dark:text-indigo-300"
+                            title="بطاقة الجرد والباركود QR"
+                            onClick={() => setQrAsset(a)}
+                          >
+                            <QrCode className="size-3.5" />
+                          </button>
                           {a.status === 'DRAFT' && (
                             <ActionButton
                               variant="delete"
@@ -367,6 +451,7 @@ export function AssetsPage() {
           qc.invalidateQueries({ queryKey: ['/assets'] });
         }}
       />
+      <AssetQrModal asset={qrAsset} onClose={() => setQrAsset(null)} base={base} />
     </div>
   );
 }
@@ -379,6 +464,8 @@ export function AssetDetailPage() {
   const base = useBaseCurrency();
   const [modal, setModal] = useState<string | null>(null);
   const [confirmDelDetail, setConfirmDelDetail] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
+  const [delMaintLog, setDelMaintLog] = useState<any | null>(null);
   const key = ['asset', id];
   const q = useQuery({ queryKey: key, queryFn: () => api.get<any>(`/assets/${id}`) });
   const refresh = (d?: any) => { if (d) qc.setQueryData(key, d); else qc.invalidateQueries({ queryKey: key }); qc.invalidateQueries({ queryKey: ['/assets'] }); };
@@ -390,7 +477,10 @@ export function AssetDetailPage() {
   const draft = a.status === 'DRAFT';
   const custodies = Array.isArray(a?.custodies) ? a.custodies : [];
   const schedule = Array.isArray(a?.schedule) ? a.schedule : [];
+  const transferHistory = Array.isArray(a?.transferHistory) ? a.transferHistory : [];
+  const maintenanceLogs = Array.isArray(a?.maintenanceLogs) ? a.maintenanceLogs : [];
   const custodian = custodies.find((c: any) => !c.effectiveTo || c.effectiveTo >= today());
+  const warrantyExpiring = Boolean(a.warrantyExpiryDate && a.warrantyExpiryDate <= new Date(Date.now() + 60 * 86_400_000).toISOString().slice(0, 10));
   return (
     <div className="space-y-4">
       <PageHeader
@@ -464,6 +554,9 @@ export function AssetDetailPage() {
             >
               <Printer className="size-3.5" /> طباعة البطاقة الملكية
             </button>
+            <button type="button" className="btn-secondary text-xs flex items-center gap-1.5" onClick={() => setQrOpen(true)}>
+              <QrCode className="size-3.5 text-indigo-600" /> بطاقة جرد QR
+            </button>
             {draft && <button className="btn-primary text-xs flex items-center gap-1.5" onClick={() => setModal('activate')}><Play className="size-3.5" /> تفعيل الأصل</button>}
             {a.status !== 'DISPOSED' && !draft && <button className="btn-secondary text-xs" onClick={() => setModal('dispose')}>استبعاد</button>}
             {draft && <button className="btn-secondary text-xs text-rose-600" onClick={() => setConfirmDelDetail(true)}><Trash2 className="size-3.5" /></button>}
@@ -475,19 +568,37 @@ export function AssetDetailPage() {
         <Stat label="التكلفة" value={money(a.costBase)} hint={`${money(a.acquisitionCost)} ${a.currencyCode} × ${Number(a.exchangeRate || 1)}`} />
         <Stat label="مجمع الإهلاك المرحّل" value={money(a.accumulatedBase)} hint={base} />
         <Stat label="القيمة الدفترية" value={money(a.netBookValueBase)} hint={base} tone="blue" />
-        <Stat label="الإهلاك" value={`${a.usefulLifeMonths} شهر`} hint={`${DEP_METHOD[a.depreciationMethod]} • ${date(a.depreciationStart)} ← ${date(a.depreciationEnd)}`} />
+        <Stat label="الإهلاك والصيانة" value={`${a.usefulLifeMonths} شهر`} hint={`${DEP_METHOD[a.depreciationMethod]} • صيانة: ${money(a.totalMaintenanceCostBase || 0)} ${base}`} />
       </div>
+
+      {a.warrantyExpiryDate && (
+        <div className={`rounded-xl border px-4 py-2.5 text-xs flex items-center justify-between gap-2 ${
+          warrantyExpiring
+            ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200'
+            : 'border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-800/50 dark:bg-emerald-950/30 dark:text-emerald-200'
+        }`}>
+          <div className="flex items-center gap-2 font-bold">
+            <ShieldAlert className="size-4 shrink-0" />
+            <span>
+              تاريخ انتهاء ضمان الشركة المصنعة: <span className="font-mono">{date(a.warrantyExpiryDate)}</span>
+              {warrantyExpiring ? ' (تنبيه: الضمان قارب على الانتهاء أو منتهٍ)' : ' (الضمان ساري المفعول)'}
+            </span>
+          </div>
+          <span className="font-mono text-[11px]">{maintenanceLogs.length} سجل صيانة</span>
+        </div>
+      )}
 
       {a.acquisitionEntryId && <p className="text-sm">قيد الاقتناء: <Link className="text-brand-600 hover:underline" to={`/acc/journals/${a.acquisitionEntryId}`}>عرض القيد</Link></p>}
       {a.disposalEntryId && <p className="text-sm">قيد الاستبعاد ({date(a.disposalDate)} — {a.disposalReason}): <Link className="text-brand-600 hover:underline" to={`/acc/journals/${a.disposalEntryId}`}>عرض القيد</Link></p>}
 
       <div className="card overflow-hidden">
-        <div className="flex items-center justify-between border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
-          <h3 className="font-semibold">سجل العهدة {custodian && <span className="ms-2 text-xs font-normal text-slate-500">الحالي: {custodian.employeeName}</span>}</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
+          <h3 className="font-semibold">سجل العهدة والتنقلات {custodian && <span className="ms-2 text-xs font-normal text-slate-500">الحالي: {custodian.employeeName}</span>}</h3>
           {a.status !== 'DISPOSED' && (
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               {custodian && <button className="btn-secondary h-8" onClick={() => setModal('return')}>استرجاع</button>}
-              <button className="btn-primary h-8" onClick={() => setModal('assign')}>{custodian ? 'نقل العهدة' : 'إسناد لموظف'}</button>
+              <button className="btn-secondary h-8 flex items-center gap-1" onClick={() => setModal('transfer')}><ArrowLeftRight className="size-3.5" /> نقل عهدة ومركز تكلفة</button>
+              <button className="btn-primary h-8" onClick={() => setModal('assign')}>{custodian ? 'إسناد لموظف جديد' : 'إسناد لموظف'}</button>
             </div>
           )}
         </div>
@@ -497,6 +608,60 @@ export function AssetDetailPage() {
             {custodies.length === 0 && <tr><td colSpan={3} className="text-center text-slate-500">لا توجد عهدة — الإهلاك لن يُحمّل على موظف.</td></tr>}
             {custodies.map((c: any) => (
               <tr key={c.id}><td><Link className="text-brand-600 hover:underline" to={`/hr/employees/${c.employeeId}`}>{c.employeeCode} — {c.employeeName}</Link></td><td>{date(c.effectiveFrom)} ← {c.effectiveTo ? date(c.effectiveTo) : 'مفتوح'}</td><td className="text-xs">{c.notes}</td></tr>
+            ))}
+          </tbody>
+        </table>
+        {transferHistory.length > 0 && (
+          <div className="border-t border-slate-200 dark:border-slate-800 p-3 bg-slate-50/50 dark:bg-slate-900/30">
+            <div className="text-xs font-bold text-slate-700 dark:text-slate-300 mb-2">تاريخ التنقلات المباشرة:</div>
+            <div className="space-y-1.5 text-xs">
+              {transferHistory.map((tr: any) => (
+                <div key={tr.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-white dark:bg-slate-900 px-3 py-1.5 border border-slate-200/80 dark:border-slate-800">
+                  <div>
+                    <span className="font-mono text-slate-500 me-2">{date(tr.transferDate)}</span>
+                    <span className="font-semibold">{tr.fromEmployeeName}</span> ← <span className="font-bold text-indigo-700 dark:text-indigo-300">{tr.toEmployeeName}</span>
+                    {tr.toCostCenterName && <span className="ms-2 text-[11px] text-slate-500">({tr.toCostCenterName})</span>}
+                  </div>
+                  <div className="text-[11px] text-slate-500">{tr.condition || tr.notes || 'تسليم واستلام'}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="card overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Wrench className="size-4 text-amber-600" />
+            <h3 className="font-semibold">سجل الصيانة الوقائية والإصلاحات</h3>
+            <Badge color="amber">إجمالي الصيانة: {money(a.totalMaintenanceCostBase || 0)} {base}</Badge>
+          </div>
+          {a.status !== 'DISPOSED' && (
+            <button type="button" className="btn-primary h-8 text-xs flex items-center gap-1" onClick={() => setModal('maintenance')}>
+              <Wrench className="size-3.5" /> تسجيل صيانة
+            </button>
+          )}
+        </div>
+        <table className="table">
+          <thead><tr><th>التاريخ</th><th>النوع</th><th>الجهة / المورد</th><th>البيان</th><th>الصيانة القادمة</th><th>التكلفة ({base})</th><th>القيد</th><th /></tr></thead>
+          <tbody>
+            {maintenanceLogs.length === 0 && <tr><td colSpan={8} className="text-center text-slate-500 py-6">لا توجد سجلات صيانة مسجلة لهذا الأصل بعد.</td></tr>}
+            {maintenanceLogs.map((m: any) => (
+              <tr key={m.id}>
+                <td className="num">{date(m.date)}</td>
+                <td><Badge color={m.kind === 'REPAIR' ? 'amber' : 'blue'}>{m.kind === 'PREVENTIVE' ? 'وقائية دورية' : m.kind === 'REPAIR' ? 'إصلاح عطل' : m.kind === 'UPGRADE' ? 'ترقية وتطوير' : 'فحص فني'}</Badge></td>
+                <td>{m.vendorName || '—'}</td>
+                <td className="text-xs">{m.description}</td>
+                <td className="num text-xs">{m.nextDueDate ? date(m.nextDueDate) : '—'}</td>
+                <td className="num font-bold">{money(m.costBase)}</td>
+                <td><JournalLinkBadge entryId={m.journalEntryId} entryNo={m.journalEntryNo} compact /></td>
+                <td className="text-end">
+                  <button type="button" className="btn-ghost h-7 px-2 text-rose-600" title="حذف سجل الصيانة وعكس القيد" onClick={() => setDelMaintLog(m)}>
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </td>
+              </tr>
             ))}
           </tbody>
         </table>
@@ -537,6 +702,47 @@ export function AssetDetailPage() {
           { name: 'bankAccountId', label: 'البنك / الصندوق', type: 'ref', ref: REF.bank },
           { name: 'reason', label: 'السبب', type: 'textarea', required: true },
         ]} />
+      <FormModal open={modal === 'transfer'} title="نقل عهدة الأصل وتحديث مركز التكلفة" onClose={() => setModal(null)} onSubmit={post('/transfer')} initial={{ transferDate: today(), costCenterId: a.costCenterId || '', branchId: a.branchId || '', condition: 'ممتازة' }}
+        note="تُغلق العهدة الحالية تلقائياً وتُفتح للموظف الجديد مع تحديث مركز التكلفة وفرع الأصل."
+        fields={[
+          { name: 'employeeId', label: 'الموظف المستلم الجديد (اتركه فارغاً للإرجاع للمستودع)', type: 'ref', ref: REF.employee },
+          { name: 'transferDate', label: 'تاريخ النقل والتسليم', type: 'date', required: true },
+          { name: 'costCenterId', label: 'مركز التكلفة الجديد', type: 'ref', ref: REF.costCenter },
+          { name: 'branchId', label: 'الفرع الجديد', type: 'ref', ref: REF.branch },
+          { name: 'condition', label: 'حالة الأصل عند الاستلام', type: 'text' },
+          { name: 'notes', label: 'ملاحظات التسليم', type: 'textarea' },
+        ]} />
+      <FormModal open={modal === 'maintenance'} title="تسجيل عملية صيانة وفحص فني للأصل" onClose={() => setModal(null)} onSubmit={post('/maintenance')} initial={{ date: today(), kind: 'PREVENTIVE', costBase: '0', costCenterId: a.costCenterId || '' }}
+        note="عند إدخال تكلفة أكبر من صفر يتم إنشاء قيد مصروف صيانة آلي في الأستاذ العام ومركز التكلفة."
+        fields={[
+          { name: 'date', label: 'تاريخ الصيانة', type: 'date', required: true },
+          { name: 'kind', label: 'نوع الصيانة', type: 'select', required: true, options: [{ value: 'PREVENTIVE', label: 'صيانة وقائية دورية' }, { value: 'REPAIR', label: 'إصلاح عطل' }, { value: 'UPGRADE', label: 'ترقية / قطع غيار' }, { value: 'INSPECTION', label: 'فحص ومعايرة' }] },
+          { name: 'vendorName', label: 'مركز الصيانة / المورد', type: 'text' },
+          { name: 'costBase', label: `التكلفة (${base})`, type: 'decimal', required: true },
+          { name: 'bankAccountId', label: 'حساب السداد (عند وجود تكلفة)', type: 'ref', ref: REF.bank },
+          { name: 'costCenterId', label: 'مركز التكلفة المحمّل عليه', type: 'ref', ref: REF.costCenter },
+          { name: 'nextDueDate', label: 'موعد الصيانة الدورية القادم (للتنبيه)', type: 'date' },
+          { name: 'description', label: 'وصف أعمال الصيانة', type: 'textarea', required: true },
+        ]} />
+      <ConfirmDialog
+        open={!!delMaintLog}
+        title="حذف سجل صيانة وعكس القيد"
+        message={delMaintLog ? `هل تريد حذف سجل الصيانة (${delMaintLog.description}) وعكس قيده المحاسبي إن وجد؟` : ''}
+        onClose={() => setDelMaintLog(null)}
+        onConfirm={async () => {
+          if (!delMaintLog) return;
+          try {
+            const next = await api.del(`/assets/${id}/maintenance/${delMaintLog.id}`);
+            refresh(next);
+            toast.success('تم حذف سجل الصيانة وعكس قيده بنجاح');
+          } catch (err) {
+            toast.error(err);
+          } finally {
+            setDelMaintLog(null);
+          }
+        }}
+      />
+      <AssetQrModal asset={qrOpen ? a : null} onClose={() => setQrOpen(false)} base={base} />
       <ConfirmDialog
         open={confirmDelDetail}
         title="حذف مسودة الأصل"

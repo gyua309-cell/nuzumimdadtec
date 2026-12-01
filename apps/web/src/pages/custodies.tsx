@@ -14,7 +14,7 @@ import { ExportMenu } from '../components/ExportMenu';
 import { ExportEngine, RoyalDetailDocumentOptions } from '../engine/export-engine';
 import { SearchableSelect } from '../components/SearchableSelect';
 import { JournalLinkBadge } from '../components/JournalPreviewPill';
-import { ActionButton, ActionGroup, AddButton, Badge, Drawer, EmptyState, ErrorState, Field, FormSection, Loading, Modal, PageHeader, Spinner, Stat, useToast } from '../components/ui';
+import { ActionButton, ActionGroup, AddButton, Badge, ConfirmDialog, Drawer, EmptyState, ErrorState, Field, FormSection, Loading, Modal, PageHeader, ReasonDialog, Spinner, Stat, useToast } from '../components/ui';
 
 export interface CustodyTransfer {
   id: string;
@@ -81,6 +81,9 @@ export interface Custody {
   closure_notes: string | null;
   closure_journal_entry_id: string | null;
   closureEntryNo: string | null;
+  cost_center_id?: string | null;
+  costCenterNameAr?: string | null;
+  cancel_reason?: string | null;
   notes: string | null;
   created_at: string;
   isLowBalance?: boolean;
@@ -137,12 +140,16 @@ export function CustodiesPage() {
 
   // Filters
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
-  const currencyFilter = 'ALL';
+  const [currencyFilter, setCurrencyFilter] = useState<string>('ALL');
+  const [costCenterFilter, setCostCenterFilter] = useState<string>('ALL');
   const [search, setSearch] = useState('');
   const [selectedCustodyId, setSelectedCustodyId] = useState<string | null>(null);
 
   // Modals state
   const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [editingCustody, setEditingCustody] = useState<Custody | null>(null);
+  const [deletingCustody, setDeletingCustody] = useState<Custody | null>(null);
+  const [cancellingCustody, setCancellingCustody] = useState<Custody | null>(null);
   const [disburseModalCustody, setDisburseModalCustody] = useState<Custody | null>(null);
   const [conversionModalCustody, setConversionModalCustody] = useState<Custody | null>(null);
   const [settlementLineModalCustody, setSettlementLineModalCustody] = useState<Custody | null>(null);
@@ -155,11 +162,12 @@ export function CustodiesPage() {
 
   // Query: Custodies List
   const { data: custodiesData, isLoading, error } = useQuery({
-    queryKey: ['custodies', statusFilter, currencyFilter, search],
+    queryKey: ['custodies', statusFilter, currencyFilter, costCenterFilter, search],
     queryFn: () => {
       const p: Record<string, string> = { pageSize: '100' };
       if (statusFilter !== 'ALL') p.status = statusFilter;
       if (currencyFilter !== 'ALL') p.currency = currencyFilter;
+      if (costCenterFilter !== 'ALL') p.costCenterId = costCenterFilter;
       if (search) p.q = search;
       return api.get<Page<Custody>>('/custodies', p);
     },
@@ -171,10 +179,18 @@ export function CustodiesPage() {
     queryFn: () => api.get<any>('/custodies/report'),
   });
 
+  // Query: Cost Centers (used both in top filter bar and forms)
+  const { data: costCenters = [] } = useQuery({
+    queryKey: ['custodies-cost-centers'],
+    staleTime: 5 * 60 * 1000,
+    queryFn: () => api.get<any>('/cost-centers', { pageSize: '200' }).then((r: any) => (Array.isArray(r) ? r : r?.data || [])),
+  });
+
   // Defer picker catalog loads until a custody modal or detail drawer is opened
   const needsPickers = Boolean(
     selectedCustodyId ||
       createModalOpen ||
+      editingCustody ||
       disburseModalCustody ||
       conversionModalCustody ||
       settlementLineModalCustody ||
@@ -192,17 +208,32 @@ export function CustodiesPage() {
     queryFn: () => api.get<any[]>('/employees', { pageSize: '100' }).then((r: any) => r.data || []),
   });
 
-  // Query: Bank & Cash accounts (101xx / 102xx / 1100 / 1110 / 1120)
+  // Query: Bank & Cash accounts (merged from Treasury Directory + GL Posting Accounts)
   const { data: bankAccounts = [] } = useQuery({
     queryKey: ['bank-accounts-picker'],
     enabled: needsPickers,
     staleTime: 5 * 60 * 1000,
-    queryFn: () => api.get<any[]>('/accounts', { postingOnly: 'true' }).then((r: any) =>
-      (r || []).filter((a: any) =>
-        ['1100', '1110', '1120', '10101', '10201', '10202'].includes(a.code) ||
-        (a.accountClass === 'ASSET' && (a.code.startsWith('101') || a.code.startsWith('102') || a.code.startsWith('111') || a.code.startsWith('112')))
-      )
-    ),
+    queryFn: async () => {
+      const [treasuryRes, accountsRes] = await Promise.all([
+        api.get<any>('/treasury/accounts').catch(() => []),
+        api.get<any[]>('/accounts', { postingOnly: 'true' }).catch(() => []),
+      ]);
+      const tList = Array.isArray(treasuryRes) ? treasuryRes : (treasuryRes?.data || []);
+      const normalizedTreasury = tList.map((b: any) => ({
+        id: b.id,
+        code: b.code || b.glAccountCode || 'BNK',
+        nameAr: `${b.name || b.bankName} (${b.currencyCode || 'SAR'})`,
+      }));
+      const seenIds = new Set(normalizedTreasury.map((x: any) => x.id));
+      const seenGlCodes = new Set(tList.map((b: any) => b.glAccountCode).filter(Boolean));
+      const glFallback = (accountsRes || [])
+        .filter((a: any) =>
+          ['1100', '1110', '1120', '10101', '10201', '10202'].includes(a.code) ||
+          (a.accountClass === 'ASSET' && (a.code.startsWith('101') || a.code.startsWith('102') || a.code.startsWith('111') || a.code.startsWith('112')))
+        )
+        .filter((a: any) => !seenIds.has(a.id) && !seenGlCodes.has(a.code));
+      return [...normalizedTreasury, ...glFallback];
+    },
   });
 
   // Query: Expense accounts for vouchers
@@ -238,6 +269,44 @@ export function CustodiesPage() {
       setCreateModalOpen(false);
       qc.invalidateQueries({ queryKey: ['custodies'] });
       qc.invalidateQueries({ queryKey: ['custodies-report-summary'] });
+    },
+    onError: (e: any) => toast.error(e),
+  });
+
+  const updateCustody = useMutation({
+    mutationFn: ({ id, body }: { id: string; body: any }) => api.patch(`/custodies/${id}`, body),
+    onSuccess: () => {
+      toast.success('تم تحديث بيانات العهدة بنجاح');
+      setEditingCustody(null);
+      qc.invalidateQueries({ queryKey: ['custodies'] });
+      qc.invalidateQueries({ queryKey: ['custodies-report-summary'] });
+      if (selectedCustodyId) qc.invalidateQueries({ queryKey: ['custody-detail', selectedCustodyId] });
+    },
+    onError: (e: any) => toast.error(e),
+  });
+
+  const deleteCustody = useMutation({
+    mutationFn: (id: string) => api.del(`/custodies/${id}`),
+    onSuccess: () => {
+      toast.success('تم حذف مسودة العهدة بنجاح');
+      setDeletingCustody(null);
+      qc.invalidateQueries({ queryKey: ['custodies'] });
+      qc.invalidateQueries({ queryKey: ['custodies-report-summary'] });
+    },
+    onError: (e: any) => toast.error(e),
+  });
+
+  const cancelCustody = useMutation({
+    mutationFn: ({ id, reason }: { id: string; reason: string }) => api.post(`/custodies/${id}/cancel`, { reason }),
+    onSuccess: () => {
+      toast.success('تم إلغاء العهدة وعكس القيود المحاسبية المرتبطة بها');
+      setCancellingCustody(null);
+      qc.invalidateQueries({ queryKey: ['custodies'] });
+      qc.invalidateQueries({ queryKey: ['custodies-report-summary'] });
+      qc.invalidateQueries({ queryKey: ['journals'] });
+      qc.invalidateQueries({ queryKey: ['accounts'] });
+      qc.invalidateQueries({ queryKey: ['bank-accounts-hub'] });
+      if (selectedCustodyId) qc.invalidateQueries({ queryKey: ['custody-detail', selectedCustodyId] });
     },
     onError: (e: any) => toast.error(e),
   });
@@ -526,8 +595,30 @@ export function CustodiesPage() {
           ))}
         </div>
 
-        {/* Search */}
-        <div className="flex items-center gap-2">
+        {/* Search & Currency / Cost Center Filters */}
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={currencyFilter}
+            onChange={(e) => setCurrencyFilter(e.target.value)}
+            className="input h-9 text-xs w-36"
+            aria-label="تصفية حسب العملة"
+          >
+            <option value="ALL">كل العملات</option>
+            <option value="SAR">ريال (SAR)</option>
+            <option value="EGP">جنيه (EGP)</option>
+            <option value="USD">دولار (USD)</option>
+          </select>
+          <select
+            value={costCenterFilter}
+            onChange={(e) => setCostCenterFilter(e.target.value)}
+            className="input h-9 text-xs w-48"
+            aria-label="تصفية حسب مركز التكلفة"
+          >
+            <option value="ALL">كل مراكز التكلفة</option>
+            {costCenters.map((cc: any) => (
+              <option key={cc.id} value={cc.id}>{cc.code} — {cc.nameAr}</option>
+            ))}
+          </select>
           <input
             type="text"
             placeholder="بحث برقم العهدة أو اسم الموظف..."
@@ -613,6 +704,11 @@ export function CustodiesPage() {
                       {/* Title & Purpose */}
                       <td className="py-3.5 px-4 min-w-[200px] max-w-sm">
                         <div className="font-bold text-slate-900 dark:text-slate-100 leading-snug">{c.title_ar}</div>
+                        {c.costCenterNameAr && (
+                          <span className="inline-block mt-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-950/40 dark:text-indigo-300 text-[10px] font-bold">
+                            مركز التكلفة: {c.costCenterNameAr}
+                          </span>
+                        )}
                         {c.purpose && <div className="text-xs text-slate-500 dark:text-slate-400 leading-snug mt-0.5">{c.purpose}</div>}
                       </td>
 
@@ -723,29 +819,29 @@ export function CustodiesPage() {
                               })
                             }
                           />
-                          {c.status === 'DRAFT' && (
+                          {c.status !== 'CANCELLED' && (
                             <ActionButton
                               variant="edit"
-                              title="تعديل العهدة"
-                              onClick={() => setSelectedCustodyId(c.id)}
+                              title={c.status === 'DRAFT' ? 'تعديل مسودة العهدة' : 'تعديل مركز التكلفة والملاحظات'}
+                              onClick={() => setEditingCustody(c)}
                             />
                           )}
                           {c.status === 'DRAFT' && (
                             <ActionButton
                               variant="delete"
-                              title="حذف العهدة"
-                              onClick={async () => {
-                                if (confirm(`حذف مسودة العهدة ${c.custody_no}؟`)) {
-                                  try {
-                                    await api.del(`/custodies/${c.id}`);
-                                    qc.invalidateQueries({ queryKey: ['/custodies'] });
-                                    toast.success('تم حذف العهدة');
-                                  } catch (err) {
-                                    toast.error(err);
-                                  }
-                                }
-                              }}
+                              title="حذف مسودة العهدة"
+                              onClick={() => setDeletingCustody(c)}
                             />
+                          )}
+                          {['DISBURSED', 'CONVERTED', 'PARTIALLY_SETTLED', 'SETTLED'].includes(c.status) && (
+                            <button
+                              type="button"
+                              onClick={() => setCancellingCustody(c)}
+                              className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded text-xs font-semibold border border-rose-200"
+                              title="إلغاء العهدة وعكس القيود المحاسبية المرتبطة"
+                            >
+                              إلغاء
+                            </button>
                           )}
                           {c.status === 'DRAFT' && (
                             <button
@@ -1257,9 +1353,45 @@ export function CustodiesPage() {
         open={createModalOpen}
         onClose={() => setCreateModalOpen(false)}
         employees={employees}
+        costCenters={costCenters}
         bankAccounts={bankAccounts}
         onSubmit={(body) => createCustody.mutate(body)}
         isPending={createCustody.isPending}
+      />
+
+      {editingCustody && (
+        <EditCustodyModal
+          custody={editingCustody}
+          onClose={() => setEditingCustody(null)}
+          employees={employees}
+          costCenters={costCenters}
+          bankAccounts={bankAccounts}
+          onSubmit={(body) => updateCustody.mutate({ id: editingCustody.id, body })}
+          isPending={updateCustody.isPending}
+        />
+      )}
+
+      <ConfirmDialog
+        open={!!deletingCustody}
+        title="حذف مسودة العهدة"
+        message={deletingCustody ? `هل أنت متأكد من حذف مسودة العهدة ${deletingCustody.custody_no} (${deletingCustody.title_ar})؟` : ''}
+        busy={deleteCustody.isPending}
+        onClose={() => setDeletingCustody(null)}
+        onConfirm={() => {
+          if (deletingCustody) deleteCustody.mutate(deletingCustody.id);
+        }}
+      />
+
+      <ReasonDialog
+        open={!!cancellingCustody}
+        danger
+        title={`إلغاء العهدة وعكس القيود: ${cancellingCustody?.custody_no || ''}`}
+        confirmText="تأكيد الإلغاء وعكس القيود"
+        onClose={() => setCancellingCustody(null)}
+        extra={<p className="mb-2 text-xs text-slate-500">سيتم إنشاء قيود عكسية لجميع حركات صرف وتسوية هذه العهدة في الأستاذ العام وإعادة رصيد البنك كما كان.</p>}
+        onConfirm={async (reason) => {
+          if (cancellingCustody) await cancelCustody.mutateAsync({ id: cancellingCustody.id, reason });
+        }}
       />
 
       {/* =========================================================================
@@ -1295,6 +1427,7 @@ export function CustodiesPage() {
           custody={settlementLineModalCustody}
           expenseAccounts={expenseAccounts}
           projects={projects}
+          costCenters={costCenters}
           onClose={() => setSettlementLineModalCustody(null)}
           onSubmit={(body) => addLine.mutate({ id: settlementLineModalCustody.id, body })}
           isPending={addLine.isPending}
@@ -1369,11 +1502,12 @@ export function CustodiesPage() {
 // Sub-Modal 1: Create Custody
 // -----------------------------------------------------------------------------
 function CreateCustodyModal({
-  open, onClose, employees, bankAccounts, onSubmit, isPending,
+  open, onClose, employees, costCenters, bankAccounts, onSubmit, isPending,
 }: {
-  open: boolean; onClose: () => void; employees: any[]; bankAccounts: any[]; onSubmit: (body: any) => void; isPending: boolean;
+  open: boolean; onClose: () => void; employees: any[]; costCenters: any[]; bankAccounts: any[]; onSubmit: (body: any) => void; isPending: boolean;
 }) {
   const [employeeId, setEmployeeId] = useState('');
+  const [costCenterId, setCostCenterId] = useState('');
   const [titleAr, setTitleAr] = useState('');
   const [purpose, setPurpose] = useState('');
   const [sourceCurrency, setSourceCurrency] = useState('SAR');
@@ -1381,11 +1515,19 @@ function CreateCustodyModal({
   const [targetCurrency, setTargetCurrency] = useState('EGP');
   const [disbursedFromAccountId, setDisbursedFromAccountId] = useState('');
 
+  const handleEmployeeChange = (empId: string) => {
+    setEmployeeId(empId);
+    const emp = employees.find((e) => e.id === empId);
+    const syncedCc = emp?.costCenterId || costCenters.find((c) => c.employeeId === empId || c.id === `cc-emp-${empId}`)?.id || '';
+    if (syncedCc) setCostCenterId(syncedCc);
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!employeeId || !titleAr || !requestedAmount) return;
     onSubmit({
       employeeId,
+      costCenterId: costCenterId || null,
       titleAr,
       purpose,
       sourceCurrency,
@@ -1406,6 +1548,7 @@ function CreateCustodyModal({
         if (!isPending && employeeId && titleAr) {
           onSubmit({
             employeeId,
+            costCenterId: costCenterId || null,
             titleAr,
             purpose,
             sourceCurrency,
@@ -1434,14 +1577,26 @@ function CreateCustodyModal({
                 label: `${emp.code} — ${emp.full_name_ar || emp.fullNameAr}`,
               }))}
               value={employeeId}
-              onChange={setEmployeeId}
+              onChange={handleEmployeeChange}
               placeholder="— ابحث واختر الموظف أمين العهدة —"
               clearable={false}
               autoFocus
             />
           </Field>
 
-          <Field label="مسمى أو عنوان العهدة بالعربية" required>
+          <Field label="مركز التكلفة المرتبط بالعهدة (يُزامن آلياً)">
+            <SearchableSelect
+              options={costCenters.map((cc) => ({
+                value: cc.id,
+                label: `${cc.code} — ${cc.nameAr}`,
+              }))}
+              value={costCenterId}
+              onChange={setCostCenterId}
+              placeholder="— افتراضي من مركز تكلفة الموظف —"
+            />
+          </Field>
+
+          <Field label="مسمى أو عنوان العهدة بالعربية" required className="md:col-span-2">
             <input
               className="input w-full"
               placeholder="مثال: عهدة المصروفات التشغيلية لفرع القاهرة - شهر يناير"
@@ -1509,6 +1664,100 @@ function CreateCustodyModal({
               onChange={setDisbursedFromAccountId}
               placeholder="— اختر حساب البنك (اختياري) —"
             />
+          </Field>
+        </FormSection>
+      </form>
+    </Modal>
+  );
+}
+
+function EditCustodyModal({
+  custody, onClose, employees, costCenters, bankAccounts, onSubmit, isPending,
+}: {
+  custody: Custody; onClose: () => void; employees: any[]; costCenters: any[]; bankAccounts: any[]; onSubmit: (body: any) => void; isPending: boolean;
+}) {
+  const isDraft = custody.status === 'DRAFT';
+  const [employeeId, setEmployeeId] = useState(custody.employee_id || '');
+  const [costCenterId, setCostCenterId] = useState(custody.cost_center_id || '');
+  const [titleAr, setTitleAr] = useState(custody.title_ar || '');
+  const [purpose, setPurpose] = useState(custody.purpose || '');
+  const [requestedAmount, setRequestedAmount] = useState(custody.requested_amount || '0');
+  const [disbursedFromAccountId, setDisbursedFromAccountId] = useState(custody.disbursed_from_account_id || '');
+  const [notes, setNotes] = useState(custody.notes || '');
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    onSubmit(
+      isDraft
+        ? { employeeId, costCenterId: costCenterId || null, titleAr, purpose, requestedAmount: parseFloat(requestedAmount || '0'), disbursedFromAccountId: disbursedFromAccountId || null, notes }
+        : { costCenterId: costCenterId || null, purpose, notes },
+    );
+  };
+
+  return (
+    <Modal
+      open={true}
+      onClose={onClose}
+      size="lg"
+      saving={isPending}
+      title={isDraft ? `تعديل مسودة العهدة: ${custody.custody_no}` : `تحديث مركز التكلفة وملاحظات العهدة: ${custody.custody_no}`}
+      footer={
+        <div className="flex items-center justify-end gap-2">
+          <button type="button" className="btn-secondary text-xs" onClick={onClose} disabled={isPending}>إلغاء</button>
+          <button type="button" className="btn-primary text-xs flex items-center gap-1.5" onClick={handleSubmit} disabled={isPending || (isDraft && (!employeeId || !titleAr))}>
+            {isPending ? <Spinner className="size-3.5" /> : <Save className="size-3.5" />} حفظ التعديلات
+          </button>
+        </div>
+      }
+    >
+      <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+        {!isDraft && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900">
+            العهدة في حالة صرف/تسوية؛ الحقول المالية مقفلة لحماية التوازن المحاسبي ويمكنك تحديث مركز التكلفة والملاحظات والغرض فقط.
+          </div>
+        )}
+        <FormSection title="بيانات العهدة ومركز التكلفة" columns={2}>
+          {isDraft && (
+            <Field label="أمين العهدة (الموظف)" required>
+              <SearchableSelect
+                options={employees.map((emp) => ({ value: emp.id, label: `${emp.code} — ${emp.full_name_ar || emp.fullNameAr}` }))}
+                value={employeeId}
+                onChange={setEmployeeId}
+                clearable={false}
+              />
+            </Field>
+          )}
+          <Field label="مركز التكلفة المرتبط">
+            <SearchableSelect
+              options={costCenters.map((cc) => ({ value: cc.id, label: `${cc.code} — ${cc.nameAr}` }))}
+              value={costCenterId}
+              onChange={setCostCenterId}
+              placeholder="— بدون مركز محدد —"
+            />
+          </Field>
+          {isDraft && (
+            <>
+              <Field label="عنوان العهدة بالعربية" required>
+                <input className="input w-full" value={titleAr} onChange={(e) => setTitleAr(e.target.value)} required />
+              </Field>
+              <Field label="المبلغ المطلوب" required>
+                <input type="number" step="any" dir="ltr" className="input w-full font-mono font-bold" value={requestedAmount} onChange={(e) => setRequestedAmount(e.target.value)} required />
+              </Field>
+              <Field label="الحساب المقترح للصرف" className="md:col-span-2">
+                <SearchableSelect
+                  options={bankAccounts.map((b) => ({ value: b.id, label: `${b.code} — ${b.nameAr}` }))}
+                  value={disbursedFromAccountId}
+                  onChange={setDisbursedFromAccountId}
+                  placeholder="— اختر البنك / الخزينة —"
+                />
+              </Field>
+            </>
+          )}
+          <Field label="الغرض والتفاصيل" className="md:col-span-2">
+            <textarea className="input w-full h-16" value={purpose} onChange={(e) => setPurpose(e.target.value)} />
+          </Field>
+          <Field label="ملاحظات إدارية" className="md:col-span-2">
+            <input className="input w-full" value={notes} onChange={(e) => setNotes(e.target.value)} />
           </Field>
         </FormSection>
       </form>
@@ -1738,14 +1987,15 @@ function ConversionCustodyModal({
 // Sub-Modal 4: Add Settlement Voucher Line
 // -----------------------------------------------------------------------------
 function AddSettlementLineModal({
-  custody, expenseAccounts, projects, onClose, onSubmit, isPending,
+  custody, expenseAccounts, projects, costCenters, onClose, onSubmit, isPending,
 }: {
-  custody: Custody; expenseAccounts: any[]; projects: any[]; onClose: () => void; onSubmit: (body: any) => void; isPending: boolean;
+  custody: Custody; expenseAccounts: any[]; projects: any[]; costCenters: any[]; onClose: () => void; onSubmit: (body: any) => void; isPending: boolean;
 }) {
   const [expenseDate, setExpenseDate] = useState(today());
   const [receiptNo, setReceiptNo] = useState('');
   const [expenseAccountId, setExpenseAccountId] = useState(expenseAccounts[0]?.id || '');
   const [projectId, setProjectId] = useState('');
+  const [costCenterId, setCostCenterId] = useState(custody.cost_center_id || '');
   const [vendorName, setVendorName] = useState('');
   const [description, setDescription] = useState('');
   const [subtotal, setSubtotal] = useState('');
@@ -1767,6 +2017,7 @@ function AddSettlementLineModal({
       receiptNo: receiptNo || null,
       expenseAccountId,
       projectId: projectId || null,
+      costCenterId: costCenterId || null,
       vendorName: vendorName || null,
       description,
       currencyCode: custody.target_currency || 'EGP',
@@ -1842,8 +2093,21 @@ function AddSettlementLineModal({
             <SearchableSelect
               options={projects.map((p) => ({ value: p.id, label: `${p.code} — ${p.nameAr}` }))}
               value={projectId}
-              onChange={setProjectId}
+              onChange={(pid) => {
+                setProjectId(pid);
+                const prj = projects.find((x) => x.id === pid);
+                if (prj?.costCenterId) setCostCenterId(prj.costCenterId);
+              }}
               placeholder="عام للمقر والفرع"
+            />
+          </Field>
+
+          <Field label="مركز التكلفة المحمّل عليه المصروف" className="md:col-span-2">
+            <SearchableSelect
+              options={costCenters.map((cc) => ({ value: cc.id, label: `${cc.code} — ${cc.nameAr}` }))}
+              value={costCenterId}
+              onChange={setCostCenterId}
+              placeholder="— افتراضي من العهدة / الموظف —"
             />
           </Field>
         </div>

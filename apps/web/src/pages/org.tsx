@@ -1,14 +1,18 @@
-import { useState, useRef } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Building2, CalendarDays, Download, Globe, History, Percent, Plus, RotateCcw, Save, Trash2, Upload, Database } from 'lucide-react';
+import { ArrowUpRight, Building2, CalendarDays, Download, FolderTree, Globe, History, Network, Percent, Plus, RotateCcw, Save, Search, Trash2, Upload, Database } from 'lucide-react';
 import { api } from '../lib/api';
 import { ExportMenu } from '../components/ExportMenu';
+import { ExportEngine } from '../engine/export-engine';
 import { useAuth } from '../lib/auth';
 import { saveStoredCompany } from '../lib/storage-company';
 import { exportAllErpData, importAllErpData, resetSystemToZero } from '../lib/local-store';
-import { date, dateTime } from '../lib/format';
+import { date, dateTime, money, today } from '../lib/format';
 import { ActiveBadge, cleanPayload, CrudPage, EntityForm, FieldDef, fieldErrors, validateFormFields } from '../components/CrudPage';
-import { Badge, Drawer, EmptyState, ErrorState, Field, Loading, Modal, PageHeader, Spinner, useToast } from '../components/ui';
+import { FormModal, REF } from '../components/forms';
+import { RowActionBar } from '../components/RowActionBar';
+import { Badge, ConfirmDialog, Drawer, EmptyState, ErrorState, Field, Loading, Modal, PageHeader, Spinner, Stat, useToast } from '../components/ui';
 
 const nameOf = (r: any) => `${r.code} — ${r.nameAr ?? r.name ?? r.titleAr}`;
 
@@ -295,27 +299,377 @@ export const BranchesPage = () => (
   />
 );
 
-const CC_TYPES = [{ value: 'DIRECT', label: 'مباشر' }, { value: 'INDIRECT', label: 'غير مباشر' }, { value: 'ADMIN', label: 'إداري' }];
-export const CostCentersPage = () => (
-  <CrudPage
-    title="مراكز التكلفة" path="/cost-centers" entityLabel="مركز تكلفة"
-    columns={[
-      { key: 'code', label: 'الرمز' }, { key: 'nameAr', label: 'الاسم' },
-      { key: 'ccType', label: 'النوع', render: (r) => CC_TYPES.find((t) => t.value === r.ccType)?.label },
-      { key: 'isPosting', label: 'تفصيلي', render: (r) => (r.isPosting ? 'نعم' : 'تجميعي') },
-      { key: 'isActive', label: 'الحالة', render: (r) => <ActiveBadge v={r.isActive} /> },
-    ]}
-    fields={[
-      { name: 'code', label: 'الرمز', type: 'text', required: true, ltr: true },
-      { name: 'nameAr', label: 'الاسم بالعربية', type: 'text', required: true },
+const CC_TYPES = [{ value: 'DIRECT', label: 'مباشر (إيرادي/مشروعي)' }, { value: 'INDIRECT', label: 'غير مباشر (تشغيلي)' }, { value: 'ADMIN', label: 'إداري وعمومي' }];
+
+export function CostCentersPage() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState('');
+  const [viewMode, setViewMode] = useState<'tree' | 'table'>('tree');
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editing, setEditing] = useState<any | null>(null);
+  const [delTarget, setDelTarget] = useState<any | null>(null);
+
+  const centersQ = useQuery({
+    queryKey: ['/cost-centers'],
+    queryFn: () => api.get<any>('/cost-centers', { pageSize: 500 }),
+  });
+
+  const analyticsQ = useQuery({
+    queryKey: ['cost-centers-live-summary'],
+    queryFn: () => api.get<any>('/reports/cost-centers'),
+  });
+
+  const rawList: any[] = useMemo(() => {
+    const raw = centersQ.data;
+    return Array.isArray(raw) ? raw : (raw?.data ?? []);
+  }, [centersQ.data]);
+
+  const metricsMap = useMemo(() => {
+    const rows: any[] = analyticsQ.data?.hierarchy || [];
+    return new Map<string, any>(rows.map((r) => [r.id, r]));
+  }, [analyticsQ.data]);
+
+  const orderedTree = useMemo(() => {
+    const byParent = new Map<string | null, any[]>();
+    for (const c of rawList) {
+      const pid = c.parentId || null;
+      const arr = byParent.get(pid) || [];
+      arr.push(c);
+      byParent.set(pid, arr);
+    }
+    const result: Array<{ row: any; depth: number; childrenCount: number }> = [];
+    const visited = new Set<string>();
+    const walk = (pid: string | null, depth: number) => {
+      const children = (byParent.get(pid) || []).sort((a, b) => String(a.code).localeCompare(String(b.code)));
+      for (const ch of children) {
+        if (visited.has(ch.id)) continue;
+        visited.add(ch.id);
+        const kids = byParent.get(ch.id) || [];
+        result.push({ row: ch, depth, childrenCount: kids.length });
+        walk(ch.id, depth + 1);
+      }
+    };
+    walk(null, 0);
+    // Any orphan parent references appended safely at root depth
+    for (const c of rawList) {
+      if (!visited.has(c.id)) {
+        result.push({ row: c, depth: 0, childrenCount: (byParent.get(c.id) || []).length });
+      }
+    }
+    return result;
+  }, [rawList]);
+
+  const filteredRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return orderedTree.filter(({ row }) => {
+      if (typeFilter && row.ccType !== typeFilter) return false;
+      if (!q) return true;
+      return (
+        String(row.code || '').toLowerCase().includes(q) ||
+        String(row.nameAr || '').toLowerCase().includes(q) ||
+        String(row.nameEn || '').toLowerCase().includes(q)
+      );
+    });
+  }, [orderedTree, search, typeFilter]);
+
+  const kpis = useMemo(() => {
+    const postingCount = rawList.filter((r) => r.isPosting).length;
+    const totalAnnualBudget = rawList.reduce((acc, r) => {
+      const ann = Number(r.annualBudget || 0);
+      const mon = Number(r.monthlyBudget || 0);
+      return acc + (ann > 0 ? ann : mon * 12);
+    }, 0);
+    const totalActualCost = Number(analyticsQ.data?.summary?.totalCost || 0);
+    const overBudgetCount = rawList.filter((r) => Boolean(metricsMap.get(r.id)?.isOverBudget)).length;
+    return { postingCount, totalAnnualBudget, totalActualCost, overBudgetCount };
+  }, [rawList, analyticsQ.data, metricsMap]);
+
+  const fields: FieldDef[] = useMemo(
+    () => [
+      { name: 'code', label: 'رمز مركز التكلفة *', type: 'text', required: true, ltr: true, autoFocus: true },
+      { name: 'nameAr', label: 'اسم المركز بالعربية *', type: 'text', required: true },
       { name: 'nameEn', label: 'الاسم بالإنجليزية', type: 'text', ltr: true },
-      { name: 'parentId', label: 'المركز الأب', type: 'ref', ref: { path: '/cost-centers', label: nameOf } },
-      { name: 'ccType', label: 'النوع', type: 'select', options: CC_TYPES, required: true, default: 'DIRECT' },
-      { name: 'isPosting', label: 'يقبل الترحيل (تفصيلي)', type: 'bool', default: true },
-      { name: 'isActive', label: 'نشط', type: 'bool', default: true },
-    ]}
-  />
-);
+      { name: 'parentId', label: 'مركز التكلفة الأب', type: 'ref', ref: REF.costCenter },
+      { name: 'ccType', label: 'تصنيف المركز *', type: 'select', options: CC_TYPES, required: true, default: 'DIRECT' },
+      { name: 'monthlyBudget', label: 'الموازنة الشهرية المعتمدة (SAR)', type: 'decimal', min: 0, default: '0' },
+      { name: 'annualBudget', label: 'الموازنة السنوية المعتمدة (SAR)', type: 'decimal', min: 0, default: '0' },
+      { name: 'linkedDepartmentId', label: 'القسم المرتبط', type: 'ref', ref: REF.department },
+      { name: 'linkedProjectId', label: 'المشروع المرتبط', type: 'ref', ref: REF.project },
+      { name: 'managerEmployeeId', label: 'المسؤول عن المركز', type: 'ref', ref: REF.employee },
+      { name: 'isPosting', label: 'مركز تحليلي يقبل الترحيل (وليس تجميعي فقط)', type: 'bool', default: true },
+      { name: 'isActive', label: 'نشط ومفعل', type: 'bool', default: true },
+      { name: 'notes', label: 'ملاحظات وضوابط الصرف', type: 'textarea' },
+    ],
+    [],
+  );
+
+  const openCreate = (parentId?: string) => {
+    setEditing(parentId ? { parentId, isPosting: true, isActive: true, ccType: 'DIRECT' } : null);
+    setModalOpen(true);
+  };
+
+  if (centersQ.isLoading && !centersQ.data) return <Loading />;
+  if (centersQ.error) return <ErrorState error={centersQ.error} />;
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title="إدارة شجرة وموازنات مراكز التكلفة"
+        subtitle="الهيكل الهرمي لمراكز التكلفة وربطها بالمشاريع والأقسام والموظفين مع متابعة الموازنات التقديرية مقابل الصرف الفعلي لحظياً."
+        icon={Network}
+        badge={<Badge color="blue">{rawList.length} مركز تكلفة</Badge>}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Link to="/reports/cost-centers" className="btn-secondary text-xs flex items-center gap-1.5">
+              تقرير الأرباح والخسائر التفصيلي <ArrowUpRight className="size-3.5" />
+            </Link>
+            <ExportMenu
+              title="دليل مراكز التكلفة والموازنات والأرصدة الفعلية"
+              filename={`cost-centers-${today()}`}
+              columns={[
+                { key: 'code', header: 'الرمز', width: 14 },
+                { key: 'nameAr', header: 'اسم المركز', width: 28 },
+                { key: 'ccTypeLabel', header: 'النوع', width: 16 },
+                { key: 'annualBudget', header: 'الموازنة السنوية', width: 16, type: 'currency', isTotal: true },
+                { key: 'actualCost', header: 'التكلفة الفعلية', width: 16, type: 'currency', isTotal: true },
+                { key: 'actualRevenue', header: 'الإيراد الفعلي', width: 16, type: 'currency', isTotal: true },
+                { key: 'netContribution', header: 'صافي المساهمة', width: 16, type: 'currency', isTotal: true },
+              ]}
+              data={filteredRows.map(({ row }) => {
+                const m = metricsMap.get(row.id);
+                return {
+                  code: row.code,
+                  nameAr: row.nameAr,
+                  ccTypeLabel: CC_TYPES.find((t) => t.value === row.ccType)?.label || row.ccType,
+                  annualBudget: Number(row.annualBudget || 0) || Number(row.monthlyBudget || 0) * 12,
+                  actualCost: Number(m?.totalCost || 0),
+                  actualRevenue: Number(m?.revenue || 0),
+                  netContribution: Number(m?.netContribution || 0),
+                };
+              })}
+            />
+            <button type="button" className="btn-primary text-xs flex items-center gap-1.5" onClick={() => openCreate()}>
+              <Plus className="size-4" /> إضافة مركز تكلفة
+            </button>
+          </div>
+        }
+      />
+
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <Stat label="إجمالي مراكز التكلفة" value={rawList.length} hint={`${kpis.postingCount} مركز تحليلي تفصيلي`} tone="indigo" icon={FolderTree} />
+        <Stat label="إجمالي الموازنات المعتمدة" value={`${money(kpis.totalAnnualBudget)} SAR`} hint="مجموع موازنات المراكز" tone="blue" icon={Building2} />
+        <Stat label="إجمالي التكاليف الفعلية (P&L)" value={`${money(kpis.totalActualCost)} SAR`} hint="مُرحّلة من القيود والمشاريع والرواتب" tone="amber" icon={Network} />
+        <Stat
+          label="مراكز متجاوزة للموازنة"
+          value={kpis.overBudgetCount}
+          hint={kpis.overBudgetCount > 0 ? 'يتطلب مراجعة الانحراف' : 'جميع المراكز ضمن الموازنة'}
+          tone={kpis.overBudgetCount > 0 ? 'red' : 'green'}
+        />
+      </div>
+
+      <div className="card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute start-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                className="input h-9 w-56 text-xs"
+                style={{ paddingInlineStart: '2rem' }}
+                placeholder="بحث برمز أو اسم المركز..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+            <select className="input h-9 text-xs" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+              <option value="">كل التصنيفات</option>
+              {CC_TYPES.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+            </select>
+          </div>
+
+          <div className="flex items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1 text-xs font-bold">
+            <button
+              type="button"
+              onClick={() => setViewMode('tree')}
+              className={`rounded-lg px-3 py-1.5 transition ${viewMode === 'tree' ? 'bg-white dark:bg-slate-900 text-indigo-600 shadow-xs' : 'text-slate-600'}`}
+            >
+              الشجرة الهرمية
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`rounded-lg px-3 py-1.5 transition ${viewMode === 'table' ? 'bg-white dark:bg-slate-900 text-indigo-600 shadow-xs' : 'text-slate-600'}`}
+            >
+              جدول تحليلي
+            </button>
+          </div>
+        </div>
+
+        {filteredRows.length === 0 ? (
+          <EmptyState text="لا توجد مراكز تكلفة مطابقة للبحث." />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="table text-xs">
+              <thead>
+                <tr>
+                  <th>المركز والهيكل</th>
+                  <th>النوع</th>
+                  <th>المستوى</th>
+                  <th className="num">الموازنة المعتمدة</th>
+                  <th className="num">التكلفة الفعلية</th>
+                  <th className="num">الإيرادات</th>
+                  <th className="num">استهلاك الموازنة</th>
+                  <th>الحالة</th>
+                  <th className="text-end">الإجراءات</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredRows.map(({ row: c, depth, childrenCount }) => {
+                  const m = metricsMap.get(c.id);
+                  const budget = Number(c.annualBudget || 0) || Number(c.monthlyBudget || 0) * 12;
+                  const actCost = Number(m?.totalCost || 0);
+                  const actRev = Number(m?.revenue || 0);
+                  const utilPct = budget > 0 ? Math.round((actCost / budget) * 100) : 0;
+                  const overBudget = budget > 0 && actCost > budget;
+                  return (
+                    <tr key={c.id} className={!c.isPosting || childrenCount > 0 ? 'bg-slate-50/70 dark:bg-slate-900/40 font-semibold' : ''}>
+                      <td>
+                        <div className="flex items-center gap-2" style={viewMode === 'tree' ? { paddingRight: `${depth * 20}px` } : undefined}>
+                          {depth > 0 && viewMode === 'tree' && <span className="text-slate-400">↳</span>}
+                          <span className="font-mono rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[11px]">{c.code}</span>
+                          <span className="font-bold text-slate-900 dark:text-white">{c.nameAr}</span>
+                        </div>
+                      </td>
+                      <td>{CC_TYPES.find((t) => t.value === c.ccType)?.label || c.ccType}</td>
+                      <td>
+                        <Badge color={c.isPosting ? 'blue' : 'slate'}>
+                          {c.isPosting ? 'تفصيلي مرحّل' : `تجميعي (${childrenCount})`}
+                        </Badge>
+                      </td>
+                      <td className="num font-mono">{budget > 0 ? `${money(budget)} SAR` : '—'}</td>
+                      <td className="num font-mono font-bold text-rose-700 dark:text-rose-400">{money(actCost)}</td>
+                      <td className="num font-mono text-emerald-700 dark:text-emerald-400">{money(actRev)}</td>
+                      <td className="num">
+                        {budget > 0 ? (
+                          <div className="w-28 ms-auto space-y-1">
+                            <div className="h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${overBudget ? 'bg-rose-600' : utilPct >= 85 ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                                style={{ width: `${Math.min(100, utilPct)}%` }}
+                              />
+                            </div>
+                            <div className={`text-[10px] font-mono font-bold ${overBudget ? 'text-rose-600' : 'text-slate-600'}`}>
+                              {utilPct}% {overBudget ? '(تجاوز ⚠️)' : ''}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td><ActiveBadge v={c.isActive !== false} /></td>
+                      <td className="text-end">
+                        <div className="flex items-center justify-end gap-1">
+                          <Link
+                            to={`/reports/cost-centers?costCenterId=${c.id}`}
+                            className="btn-ghost h-7 px-2 text-indigo-600 font-bold"
+                            title="عرض الحركات والتحليل التفصيلي للمركز"
+                          >
+                            تحليل
+                          </Link>
+                          <button
+                            type="button"
+                            className="btn-ghost h-7 px-2 text-emerald-700"
+                            title="إضافة مركز فرعي تحت هذا المركز"
+                            onClick={() => openCreate(c.id)}
+                          >
+                            + فرعي
+                          </button>
+                          <RowActionBar
+                            onPreview={() =>
+                              ExportEngine.openDetailPreview({
+                                title: `بطاقة مركز التكلفة: ${c.nameAr}`,
+                                subtitle: `${c.code} — ${CC_TYPES.find((t) => t.value === c.ccType)?.label || c.ccType}`,
+                                filename: `cost-center-${c.code}`,
+                                docNo: c.code,
+                                docDate: today(),
+                                currency: 'SAR',
+                                statusLabel: c.isActive !== false ? 'نشط' : 'معطل',
+                                statusTone: c.isActive !== false ? 'green' : 'amber',
+                                kpis: [
+                                  { label: 'الموازنة المعتمدة', value: `${money(budget)} SAR`, tone: 'navy' },
+                                  { label: 'التكلفة الفعلية', value: `${money(actCost)} SAR`, tone: 'rose' },
+                                  { label: 'الإيرادات الفعلية', value: `${money(actRev)} SAR`, tone: 'emerald' },
+                                ],
+                                metaFields: [
+                                  { label: 'الرمز', value: c.code },
+                                  { label: 'الاسم بالعربية', value: c.nameAr },
+                                  { label: 'التصنيف', value: CC_TYPES.find((t) => t.value === c.ccType)?.label || c.ccType },
+                                  { label: 'الملاحظات', value: c.notes || '—' },
+                                ],
+                              })
+                            }
+                            onEdit={() => {
+                              setEditing(c);
+                              setModalOpen(true);
+                            }}
+                            onDelete={() => setDelTarget(c)}
+                          />
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <FormModal
+        open={modalOpen}
+        wide
+        title={editing?.id ? `تعديل مركز التكلفة — ${editing.nameAr}` : 'إنشاء مركز تكلفة وموازنة جديدة'}
+        fields={editing?.id ? fields.filter((f) => f.name !== 'code') : fields}
+        initial={editing || { ccType: 'DIRECT', isPosting: true, isActive: true }}
+        onClose={() => {
+          setModalOpen(false);
+          setEditing(null);
+        }}
+        onSubmit={async (body) => {
+          if (editing?.id) {
+            await api.patch(`/cost-centers/${editing.id}`, body);
+          } else {
+            await api.post('/cost-centers', body);
+          }
+          qc.invalidateQueries({ queryKey: ['/cost-centers'] });
+          qc.invalidateQueries({ queryKey: ['cost-centers-live-summary'] });
+        }}
+      />
+
+      <ConfirmDialog
+        open={!!delTarget}
+        title={`حذف مركز التكلفة: ${delTarget?.nameAr || ''}`}
+        message="سيتم التحقق من خلو المركز من أي مراكز فرعية أو قيود محاسبية مرحّلة قبل الحذف. هل تريد المتابعة؟"
+        confirmText="تأكيد الحذف"
+        danger
+        onClose={() => setDelTarget(null)}
+        onConfirm={async () => {
+          if (!delTarget) return;
+          try {
+            await api.del(`/cost-centers/${delTarget.id}`);
+            toast.success('تم حذف مركز التكلفة بنجاح');
+            setDelTarget(null);
+            qc.invalidateQueries({ queryKey: ['/cost-centers'] });
+            qc.invalidateQueries({ queryKey: ['cost-centers-live-summary'] });
+          } catch (e) {
+            toast.error(e);
+          }
+        }}
+      />
+    </div>
+  );
+}
 
 export const DepartmentsPage = () => (
   <CrudPage

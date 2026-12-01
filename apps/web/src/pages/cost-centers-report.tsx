@@ -198,6 +198,8 @@ export function CostCentersReportPage() {
     { key: 'directCost', header: `تكلفة مباشرة (${base})`, width: 16, type: 'currency' as const },
     { key: 'operatingExpense', header: `مصروفات تشغيلية (${base})`, width: 16, type: 'currency' as const },
     { key: 'totalCost', header: `إجمالي التكلفة (${base})`, width: 16, type: 'currency' as const },
+    { key: 'effectiveBudget', header: `الموازنة المعتمدة (${base})`, width: 16, type: 'currency' as const },
+    { key: 'budgetUtilizationPct', header: 'استهلاك الموازنة %', width: 14, type: 'percent' as const },
     { key: 'netContribution', header: `صافي المساهمة (${base})`, width: 16, type: 'currency' as const },
     { key: 'marginPct', header: 'الهامش %', width: 11, type: 'percent' as const },
     { key: 'shareOfTotalCostPct', header: 'حصة التكلفة %', width: 12, type: 'percent' as const },
@@ -213,6 +215,8 @@ export function CostCentersReportPage() {
         directCost: cv(r.directCost || 0),
         operatingExpense: cv(r.operatingExpense || 0),
         totalCost: cv(r.totalCost || 0),
+        effectiveBudget: cv(r.effectiveBudget || 0),
+        budgetUtilizationPct: Number(r.budgetUtilizationPct || 0),
         netContribution: cv(r.netContribution || 0),
         marginPct: Number(r.marginPct || 0),
         shareOfTotalCostPct: Number(r.shareOfTotalCostPct || 0),
@@ -494,6 +498,7 @@ export function CostCentersReportPage() {
                         <th className="num">تكلفة مباشرة</th>
                         <th className="num">مصروف تشغيلي</th>
                         <th className="num">إجمالي التكلفة</th>
+                        <th className="num">الموازنة / الانحراف</th>
                         <th className="num">صافي المساهمة</th>
                         <th className="num">الهامش %</th>
                         <th className="num">حصة التكلفة %</th>
@@ -560,6 +565,18 @@ export function CostCentersReportPage() {
                             <td className="num">{fm(r.directCost)}</td>
                             <td className="num">{fm(r.operatingExpense)}</td>
                             <td className="num font-bold text-rose-700 dark:text-rose-400">{fm(r.totalCost)}</td>
+                            <td className="num font-mono text-[11px]">
+                              {Number(r.effectiveBudget || 0) > 0 ? (
+                                <div className="space-y-0.5">
+                                  <div>{fm(r.effectiveBudget)}</div>
+                                  <Badge color={r.isOverBudget ? 'red' : Number(r.budgetUtilizationPct || 0) >= 85 ? 'amber' : 'green'}>
+                                    {r.budgetUtilizationPct}% {r.isOverBudget ? 'تجاوز ⚠️' : ''}
+                                  </Badge>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
                             <td className={`num font-extrabold ${net >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}`}>
                               {fm(r.netContribution)}
                             </td>
@@ -699,6 +716,18 @@ export function CostCentersReportPage() {
                             <td className="num">{fm(r.directCost)}</td>
                             <td className="num">{fm(r.operatingExpense)}</td>
                             <td className="num font-bold text-rose-700 dark:text-rose-400">{fm(r.totalCost)}</td>
+                            <td className="num font-mono text-[11px]">
+                              {Number(r.effectiveBudget || 0) > 0 ? (
+                                <div className="space-y-0.5">
+                                  <div>{fm(r.effectiveBudget)}</div>
+                                  <Badge color={r.isOverBudget ? 'red' : Number(r.budgetUtilizationPct || 0) >= 85 ? 'amber' : 'green'}>
+                                    {r.budgetUtilizationPct}% {r.isOverBudget ? 'تجاوز ⚠️' : ''}
+                                  </Badge>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
                             <td className={`num font-extrabold ${net >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}`}>
                               {fm(r.netProfit)}
                             </td>
@@ -731,6 +760,7 @@ export function CostCentersReportPage() {
                         <th className="num">سندات قبض / صرف</th>
                         <th className="num">شيكات</th>
                         <th className="num">إجمالي التكلفة</th>
+                        <th className="num">الموازنة / الانحراف</th>
                         <th className="num">صافي المساهمة</th>
                         <th className="num">الهامش %</th>
                         <th className="num">القيود</th>
@@ -761,6 +791,18 @@ export function CostCentersReportPage() {
                             </td>
                             <td className="num text-xs font-mono">{fm(r.chequesTotal || 0)}</td>
                             <td className="num font-bold text-rose-700 dark:text-rose-400">{fm(r.totalCost)}</td>
+                            <td className="num font-mono text-[11px]">
+                              {Number(r.effectiveBudget || 0) > 0 ? (
+                                <div className="space-y-0.5">
+                                  <div>{fm(r.effectiveBudget)}</div>
+                                  <Badge color={r.isOverBudget ? 'red' : Number(r.budgetUtilizationPct || 0) >= 85 ? 'amber' : 'green'}>
+                                    {r.budgetUtilizationPct}% {r.isOverBudget ? 'تجاوز ⚠️' : ''}
+                                  </Badge>
+                                </div>
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
                             <td className={`num font-extrabold ${net >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}`}>
                               {fm(r.netContribution)}
                             </td>

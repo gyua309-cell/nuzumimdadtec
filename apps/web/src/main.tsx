@@ -3,14 +3,22 @@ import { createRoot } from 'react-dom/client';
 import { HashRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import './index.css';
-import { ApiError, session } from './lib/api';
+import { ApiError, getApiBaseUrl, getCustomApiUrl, isDemoFallbackEnabled, session } from './lib/api';
 import { AuthProvider, useAuth } from './lib/auth';
 import { AppShell } from './components/AppShell';
 import { ErrorBoundary, Loading, ToastProvider } from './components/ui';
 
 import { installChunkErrorRecovery, lazyWithRetry } from './lib/chunk-recovery';
+import { initRealtimeSyncEngine, registerRealtimeBridge } from './lib/realtime-sync';
 
 installChunkErrorRecovery();
+registerRealtimeBridge({
+  getApiBaseUrl,
+  getCustomApiUrl,
+  isDemoFallbackEnabled,
+  env: (import.meta as any).env || {},
+});
+initRealtimeSyncEngine();
 
 const lazyNamed = <T extends Record<string, any>>(loader: () => Promise<T>, name: keyof T) =>
   lazyWithRetry(loader, name);
@@ -65,6 +73,7 @@ const AuditLogPage = lazyNamed(loadAdmin, 'AuditLogPage');
 const RolesPage = lazyNamed(loadAdmin, 'RolesPage');
 const SecurityEventsPage = lazyNamed(loadAdmin, 'SecurityEventsPage');
 const UsersPage = lazyNamed(loadAdmin, 'UsersPage');
+const SyncCenterPage = lazyNamed(() => import('./pages/sync-center'), 'SyncCenterPage');
 
 const loadHr = () => import('./pages/hr');
 const EmployeeDetailPage = lazyNamed(loadHr, 'EmployeeDetailPage');
@@ -267,6 +276,7 @@ function Root() {
           <Route path="audit/security" element={<SecurityEventsPage />} />
           <Route path="settings/users" element={<UsersPage />} />
           <Route path="settings/roles" element={<RolesPage />} />
+          <Route path="settings/sync" element={<SyncCenterPage />} />
           <Route path="settings/password" element={<ChangePasswordInline />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>

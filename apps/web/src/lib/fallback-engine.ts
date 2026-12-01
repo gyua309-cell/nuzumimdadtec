@@ -436,7 +436,11 @@ export function resolvePeriodByIdOrDate(periodId?: string | null, dateStr?: stri
     const d = dateStr.slice(0, 10);
     return periods.find((x) => !x.isAdjustmentPeriod && x.startDate <= d && x.endDate >= d) || null;
   }
-  return periods.find((x) => x.status === 'OPEN' && !x.isAdjustmentPeriod) || periods[periods.length - 1] || null;
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const currentOpen = periods.find(
+    (x) => x.status === 'OPEN' && !x.isAdjustmentPeriod && x.startDate <= todayIso && x.endDate >= todayIso,
+  );
+  return currentOpen || periods.find((x) => x.status === 'OPEN' && !x.isAdjustmentPeriod) || periods[periods.length - 1] || null;
 }
 
 export function assertPeriodOpen(periodIdOrDate: string | null | undefined, operationLabel: string): any | null {

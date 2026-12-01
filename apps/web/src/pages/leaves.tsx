@@ -32,7 +32,15 @@ import {
   useToast,
 } from '../components/ui';
 
-type TabKey = 'requests' | 'balances' | 'alerts';
+type TabKey = 'requests' | 'attendance' | 'balances' | 'alerts';
+
+const ATTENDANCE_STATUS: Record<string, { label: string; color: 'green' | 'amber' | 'red' | 'blue' | 'slate' }> = {
+  PRESENT: { label: 'حاضر منتظم', color: 'green' },
+  LATE: { label: 'تأخير صباحي', color: 'amber' },
+  ABSENT: { label: 'غياب بدون عذر', color: 'red' },
+  OVERTIME: { label: 'دوام بساعات إضافية', color: 'blue' },
+  REMOTE: { label: 'عمل عن بُعد', color: 'slate' },
+};
 
 export function LeavesPage() {
   const qc = useQueryClient();
@@ -44,14 +52,21 @@ export function LeavesPage() {
   const [typeFilter, setTypeFilter] = useState('');
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [attModalOpen, setAttModalOpen] = useState(false);
   const [approveTarget, setApproveTarget] = useState<any | null>(null);
   const [rejectTarget, setRejectTarget] = useState<any | null>(null);
   const [cancelTarget, setCancelTarget] = useState<any | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<any | null>(null);
+  const [delAttTarget, setDelAttTarget] = useState<any | null>(null);
 
   const leavesQ = useQuery({
     queryKey: ['/leaves'],
     queryFn: () => api.get<any>('/leaves'),
+  });
+
+  const attendanceQ = useQuery({
+    queryKey: ['/attendance'],
+    queryFn: () => api.get<any>('/attendance'),
   });
 
   const balancesQ = useQuery({
@@ -68,6 +83,11 @@ export function LeavesPage() {
     const raw = leavesQ.data;
     return Array.isArray(raw) ? raw : (raw?.data ?? []);
   }, [leavesQ.data]);
+
+  const allAttendance: any[] = useMemo(() => {
+    const raw = attendanceQ.data;
+    return Array.isArray(raw) ? raw : (raw?.data ?? []);
+  }, [attendanceQ.data]);
 
   const balances: any[] = useMemo(() => {
     const raw = balancesQ.data;
@@ -114,6 +134,17 @@ export function LeavesPage() {
     });
   }, [alertItems, search]);
 
+  const filteredAttendance = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return allAttendance;
+    return allAttendance.filter((a: any) =>
+      String(a.employeeName || '').toLowerCase().includes(q) ||
+      String(a.employeeCode || '').toLowerCase().includes(q) ||
+      String(a.workDate || '').includes(q) ||
+      String(a.notes || '').toLowerCase().includes(q),
+    );
+  }, [allAttendance, search]);
+
   const stats = useMemo(() => {
     const pendingCount = allLeaves.filter((l) => l.status === 'PENDING').length;
     const approvedDays = allLeaves
@@ -131,6 +162,7 @@ export function LeavesPage() {
 
   const invalidateAll = () => {
     qc.invalidateQueries({ queryKey: ['/leaves'] });
+    qc.invalidateQueries({ queryKey: ['/attendance'] });
     qc.invalidateQueries({ queryKey: ['/leaves/balances'] });
     qc.invalidateQueries({ queryKey: ['/hr/alerts'] });
     qc.invalidateQueries({ queryKey: ['/monthly-variables'] });
@@ -170,6 +202,36 @@ export function LeavesPage() {
           usedSick: Number(b.usedSick ?? 0),
           usedUnpaid: Number(b.usedUnpaid ?? 0),
           pendingCount: Number(b.pendingCount ?? 0),
+        })),
+      };
+    }
+
+    if (tab === 'attendance') {
+      return {
+        title: 'سجل الحضور والانصراف وساعات العمل الإضافي للموظفين',
+        subtitle: 'متابعة الانضباط اليومي وربط ساعات الإضافي والغياب بمتغيرات مسيّر الرواتب',
+        filename: 'hr-attendance-sheet',
+        columns: [
+          { key: 'workDate', header: 'التاريخ', width: 14, type: 'date' },
+          { key: 'employeeCode', header: 'الرمز', width: 12 },
+          { key: 'employeeName', header: 'الموظف', width: 24 },
+          { key: 'statusLabel', header: 'الحالة', width: 16 },
+          { key: 'checkIn', header: 'الحضور', width: 10 },
+          { key: 'checkOut', header: 'الانصراف', width: 10 },
+          { key: 'workedHours', header: 'ساعات العمل', width: 13, type: 'number', isTotal: true },
+          { key: 'overtimeHours', header: 'ساعات إضافي', width: 13, type: 'number', isTotal: true },
+          { key: 'syncedImpactText', header: 'الأثر بالرواتب', width: 20 },
+        ],
+        rows: filteredAttendance.map((a: any) => ({
+          workDate: date(a.workDate),
+          employeeCode: a.employeeCode ?? '—',
+          employeeName: a.employeeName ?? '—',
+          statusLabel: ATTENDANCE_STATUS[a.status]?.label ?? a.status,
+          checkIn: a.checkIn ?? '—',
+          checkOut: a.checkOut ?? '—',
+          workedHours: Number(a.workedHours ?? 0),
+          overtimeHours: Number(a.overtimeHours ?? 0),
+          syncedImpactText: a.syncedImpactText ?? '—',
         })),
       };
     }
@@ -221,7 +283,7 @@ export function LeavesPage() {
         reason: l.reason ?? '—',
       })),
     };
-  }, [tab, filteredBalances, filteredAlerts, filteredLeaves]);
+  }, [tab, filteredBalances, filteredAlerts, filteredLeaves, filteredAttendance]);
 
   if (leavesQ.isLoading && !leavesQ.data) return <Loading />;
   if (leavesQ.error) return <ErrorState error={leavesQ.error} />;
@@ -254,6 +316,9 @@ export function LeavesPage() {
                 { label: 'تنبيهات الالتزام', value: String(stats.totalAlerts), tone: 'rose' },
               ]}
             />
+            <button type="button" className="btn-secondary text-xs flex items-center gap-1.5" onClick={() => setAttModalOpen(true)}>
+              <Clock className="size-3.5" /> تسجيل حضور / إضافي
+            </button>
             <button type="button" className="btn-primary flex items-center gap-1.5" onClick={() => setCreateOpen(true)}>
               <Plus className="size-4" /> تسجيل طلب إجازة
             </button>
@@ -307,6 +372,17 @@ export function LeavesPage() {
               }`}
             >
               طلبات الإجازات ({allLeaves.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('attendance')}
+              className={`rounded-lg px-3.5 py-1.5 text-xs font-bold transition ${
+                tab === 'attendance'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+              }`}
+            >
+              سجل الحضور والإضافي ({allAttendance.length})
             </button>
             <button
               type="button"
@@ -492,6 +568,91 @@ export function LeavesPage() {
                       </tr>
                     );
                   })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+
+        {/* Tab 4: Attendance & Overtime Logs */}
+        {tab === 'attendance' && (
+          <div className="overflow-x-auto">
+            {attendanceQ.isLoading ? (
+              <Loading />
+            ) : filteredAttendance.length === 0 ? (
+              <EmptyState
+                text="لا توجد سجلات حضور أو إضافي مسجلة بعد."
+                action={
+                  <button type="button" className="btn-primary text-xs" onClick={() => setAttModalOpen(true)}>
+                    <Clock className="size-3.5" /> تسجيل أول حركة حضور
+                  </button>
+                }
+              />
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>التاريخ</th>
+                    <th>الموظف</th>
+                    <th>القسم</th>
+                    <th>الحالة</th>
+                    <th>الحضور / الانصراف</th>
+                    <th className="num">ساعات العمل</th>
+                    <th className="num">الإضافي / التأخير</th>
+                    <th>الربط بمسير الرواتب</th>
+                    <th className="text-end">إجراءات</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredAttendance.map((a: any) => (
+                    <tr key={a.id}>
+                      <td className="font-mono text-xs">{date(a.workDate)}</td>
+                      <td>
+                        <Link to={`/hr/employees/${a.employeeId}`} className="font-semibold text-brand-700 hover:underline">
+                          {a.employeeName}
+                        </Link>
+                        {a.employeeCode && <div className="font-mono text-[11px] text-slate-500">{a.employeeCode}</div>}
+                      </td>
+                      <td className="text-xs text-slate-600">{a.departmentName || '—'}</td>
+                      <td>
+                        <Badge color={ATTENDANCE_STATUS[a.status]?.color}>
+                          {ATTENDANCE_STATUS[a.status]?.label ?? a.status}
+                        </Badge>
+                      </td>
+                      <td className="font-mono text-xs" dir="ltr">
+                        {a.checkIn ? `${a.checkIn} → ${a.checkOut || '—'}` : '—'}
+                      </td>
+                      <td className="num font-mono">{a.workedHours} ساعة</td>
+                      <td className="num text-xs">
+                        {Number(a.overtimeHours || 0) > 0 && (
+                          <Badge color="blue">+{a.overtimeHours} س إضافي</Badge>
+                        )}
+                        {Number(a.lateMinutes || 0) > 0 && (
+                          <Badge color="amber">تأخير {a.lateMinutes} د</Badge>
+                        )}
+                        {!Number(a.overtimeHours || 0) && !Number(a.lateMinutes || 0) && '—'}
+                      </td>
+                      <td className="text-xs">
+                        {a.syncedImpactText ? (
+                          <span className={`font-bold ${String(a.syncedImpactText).startsWith('-') ? 'text-rose-600' : 'text-emerald-600'}`}>
+                            {a.syncedImpactText}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">منتظم</span>
+                        )}
+                      </td>
+                      <td className="text-end">
+                        <button
+                          type="button"
+                          className="btn-ghost h-7 px-2 text-rose-600"
+                          title="حذف السجل وعكس أثره"
+                          onClick={() => setDelAttTarget(a)}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             )}
@@ -721,6 +882,57 @@ export function LeavesPage() {
           await api.del(`/leaves/${deleteTarget.id}`);
           toast.success('تم حذف سجل الإجازة بنجاح');
           setDeleteTarget(null);
+          invalidateAll();
+        }}
+      />
+
+      {/* Record Attendance / Overtime Modal */}
+      <FormModal
+        open={attModalOpen}
+        title="تسجيل حركة حضور وانصراف وساعات إضافي"
+        subtitle="الربط الآلي بسجل الدوام ومتغيرات مسيّر الرواتب"
+        note="عند تسجيل ساعات إضافي أو غياب بدون عذر وتفعيل خيار التزامن، ينشئ النظام تلقائياً متغير مسيّر رواتب معتمداً للراتب الشهري."
+        onClose={() => setAttModalOpen(false)}
+        initial={{
+          workDate: today(),
+          status: 'PRESENT',
+          checkIn: '09:00',
+          checkOut: '17:00',
+          workedHours: '8',
+          overtimeHours: '0',
+          lateMinutes: '0',
+          syncToPayroll: true,
+        }}
+        fields={[
+          { name: 'employeeId', label: 'الموظف *', type: 'ref', ref: REF.employee, required: true },
+          { name: 'workDate', label: 'تاريخ الدوام *', type: 'date', required: true },
+          { name: 'status', label: 'حالة الحضور *', type: 'select', options: opts(ATTENDANCE_STATUS), required: true },
+          { name: 'checkIn', label: 'وقت الحضور (مثال 09:00)', type: 'text', ltr: true },
+          { name: 'checkOut', label: 'وقت الانصراف (مثال 17:00)', type: 'text', ltr: true },
+          { name: 'workedHours', label: 'ساعات العمل الفعلية', type: 'decimal', default: '8' },
+          { name: 'overtimeHours', label: 'ساعات العمل الإضافي (×1.5)', type: 'decimal', default: '0' },
+          { name: 'lateMinutes', label: 'دقائق التأخير', type: 'number', default: '0' },
+          { name: 'notes', label: 'ملاحظات الدوام', type: 'textarea' },
+          { name: 'syncToPayroll', label: 'ترحيل أثر الإضافي أو الغياب آلياً لمتغيرات الرواتب', type: 'bool', default: true },
+        ]}
+        onSubmit={async (body) => {
+          await api.post('/attendance', body);
+          invalidateAll();
+          setTab('attendance');
+        }}
+      />
+
+      {/* Delete Attendance Confirm */}
+      <ConfirmDialog
+        open={!!delAttTarget}
+        title="حذف سجل الحضور"
+        message="سيتم حذف سجل الحضور وإزالة أي قيد إضافي أو خصم مرتبط به من متغيرات الرواتب. هل أنت متأكد؟"
+        onClose={() => setDelAttTarget(null)}
+        onConfirm={async () => {
+          if (!delAttTarget) return;
+          await api.del(`/attendance/${delAttTarget.id}`);
+          toast.success('تم حذف سجل الحضور وعكس أثره');
+          setDelAttTarget(null);
           invalidateAll();
         }}
       />

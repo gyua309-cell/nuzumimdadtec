@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowLeftRight, Building,
-  Landmark, Layers, Plus, Printer, RefreshCw, Save, Wallet
+  ArrowLeftRight, BarChart3, Building, CheckCircle2, FileCheck,
+  Landmark, Layers, PieChart, Plus, Printer, RefreshCw, Save, Scale, Search, Wallet
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { api } from '../lib/api';
+import { ExecutiveBarChart, ExecutiveChartCard, ExecutiveDonutChart } from '../components/ExecutiveCharts';
 import { ExportMenu } from '../components/ExportMenu';
 import { ExportEngine, type RoyalDetailDocumentOptions } from '../engine/export-engine';
 import { useAuth, useBaseCurrency } from '../lib/auth';
@@ -54,12 +55,23 @@ export function BanksHubPage() {
   const qc = useQueryClient();
 
   // State
+  const [tab, setTab] = useState<'directory' | 'transfers' | 'reconciliation'>('directory');
+  const [bankSearch, setBankSearch] = useState('');
   const [transferModalOpen, setTransferModalOpen] = useState(false);
   const [newBankModalOpen, setNewBankModalOpen] = useState(false);
   const [editingBank, setEditingBank] = useState<BankAccount | null>(null);
   const [deletingBank, setDeletingBank] = useState<BankAccount | null>(null);
   const [cancellingTransfer, setCancellingTransfer] = useState<BankTransferRecord | null>(null);
   const [printTransfer, setPrintTransfer] = useState<BankTransferRecord | null>(null);
+
+  // Bank Reconciliation state
+  const [reconBankId, setReconBankId] = useState('');
+  const [statementDate, setStatementDate] = useState(today());
+  const [statementBalance, setStatementBalance] = useState('');
+  const [bankCharges, setBankCharges] = useState('0');
+  const [reconCostCenterId, setReconCostCenterId] = useState('');
+  const [reconNotes, setReconNotes] = useState('');
+  const [selectedLineIds, setSelectedLineIds] = useState<string[]>([]);
 
   const deleteBankMut = useMutation({
     mutationFn: (id: string) => api.del(`/treasury/accounts/${id}`),
@@ -143,12 +155,41 @@ export function BanksHubPage() {
     signatureLabels: ['أمين الخزينة / المحاسب', 'المراجعة والتدقيق', 'اعتماد المدير المالي'],
   });
 
+  const buildReconDoc = (rec: any): RoyalDetailDocumentOptions => ({
+    title: `بيان مطابقة وتسوية كشف حساب بنكي`,
+    subtitle: `${rec.bankAccountName || 'الحساب البنكي'} — كشف حتى ${date(rec.statementDate)}`,
+    filename: `bank-reconciliation-${rec.statementDate}-${rec.id?.slice(0, 6) || 'rec'}`,
+    docNo: rec.adjustmentJournalEntryNo || `REC-${rec.statementDate}`,
+    docDate: date(rec.statementDate),
+    currency: rec.currencyCode || 'SAR',
+    statusLabel: Math.abs(Number(rec.difference || 0)) < 0.01 ? 'متطابق 100%' : 'مرحّل مع فرق تسوية',
+    statusTone: Math.abs(Number(rec.difference || 0)) < 0.01 ? 'green' : 'amber',
+    kpis: [
+      { label: 'رصيد كشف البنك', value: `${money(rec.statementBalance)} ${rec.currencyCode || 'SAR'}`, tone: 'navy' },
+      { label: 'الرصيد الدفتري المعدّل', value: `${money(rec.clearedBalance || rec.bookBalance)} ${rec.currencyCode || 'SAR'}`, tone: 'emerald' },
+      { label: 'العمولات البنكية', value: `${money(rec.bankCharges || 0)} ${rec.currencyCode || 'SAR'}`, tone: 'amber' },
+      { label: 'فرق التسوية', value: `${money(rec.difference || 0)} ${rec.currencyCode || 'SAR'}`, tone: Math.abs(Number(rec.difference || 0)) < 0.01 ? 'emerald' : 'rose' },
+    ],
+    metaFields: [
+      { label: 'الحساب البنكي', value: rec.bankAccountName || '—' },
+      { label: 'تاريخ الكشف', value: date(rec.statementDate) },
+      { label: 'عدد الحركات المطابقة', value: `${Array.isArray(rec.clearedLineIds) ? rec.clearedLineIds.length : 0} حركة` },
+      { label: 'قيد العمولات البنكية', value: rec.adjustmentJournalEntryNo || 'بدون عمولة' },
+      { label: 'ملاحظات التسوية', value: rec.notes || '—' },
+    ],
+    totalAmountForTafqeet: Math.max(0, Number(rec.statementBalance || 0)),
+    signatureLabels: ['المحاسب المسؤول', 'المراجعة الداخلية', 'اعتماد المدير المالي'],
+  });
+
   // Queries
   const { data: bankAccounts = [], isLoading, error, refetch } = useQuery({
     queryKey: ['bank-accounts-hub'],
     queryFn: async () => {
-      const res = await api.get<any>('/bank-accounts', { pageSize: '50' }).catch(() => []);
-      const rawAccounts = res?.data || res || [];
+      const treasuryRes = await api.get<any>('/treasury/accounts').catch(() => null);
+      const res = treasuryRes && (Array.isArray(treasuryRes) || Array.isArray(treasuryRes?.data))
+        ? treasuryRes
+        : await api.get<any>('/bank-accounts', { pageSize: '50' }).catch(() => []);
+      const rawAccounts = Array.isArray(res) ? res : (res?.data || []);
       const glAccounts = await api.get<any[]>('/accounts', { postingOnly: 'true' }).catch(() => []);
       const glMap = new Map<string, any>(glAccounts.map((a: any) => [a.id, a]));
 
@@ -158,8 +199,8 @@ export function BanksHubPage() {
 
         return {
           ...b,
-          glAccountCode: gl?.code || '1100',
-          glAccountNameAr: gl?.nameAr || 'النقدية بالبنوك',
+          glAccountCode: b.glAccountCode || gl?.code || '1100',
+          glAccountNameAr: b.glAccountNameAr || gl?.nameAr || 'النقدية بالبنوك',
           balance: actualBal,
         };
       });
@@ -181,7 +222,98 @@ export function BanksHubPage() {
     },
   });
 
+  // Query: Cost Centers for Bank Fee allocation
+  const { data: costCenters = [] } = useQuery({
+    queryKey: ['banks-cost-centers'],
+    staleTime: 5 * 60 * 1000,
+    queryFn: async () => {
+      const res: any = await api.get<any>('/cost-centers', { pageSize: '200' }).catch(() => []);
+      return Array.isArray(res) ? res : (Array.isArray(res?.data) ? res.data : []);
+    },
+  });
+
+  const effectiveReconBankId = reconBankId || bankAccounts[0]?.id || '';
+
+  const { data: reconItemsData, isLoading: isReconItemsLoading } = useQuery({
+    queryKey: ['bank-reconciliation-items', effectiveReconBankId],
+    enabled: tab === 'reconciliation' && Boolean(effectiveReconBankId),
+    queryFn: () => api.get<any>('/treasury/reconciliation-items', { bankAccountId: effectiveReconBankId }),
+  });
+
+  const { data: reconHistory = [] } = useQuery({
+    queryKey: ['bank-reconciliations', effectiveReconBankId],
+    enabled: tab === 'reconciliation',
+    queryFn: async () => {
+      const res: any = await api.get<any>('/treasury/reconciliations', effectiveReconBankId ? { bankAccountId: effectiveReconBankId } : undefined).catch(() => []);
+      return Array.isArray(res) ? res : (Array.isArray(res?.data) ? res.data : []);
+    },
+  });
+
+  const reconcileMut = useMutation({
+    mutationFn: () => {
+      if (!effectiveReconBankId) throw new Error('يرجى اختيار الحساب البنكي أولاً');
+      if (statementBalance === '') throw new Error('يرجى إدخال رصيد كشف الحساب البنكي الفعلي');
+      return api.post('/treasury/reconciliations', {
+        bankAccountId: effectiveReconBankId,
+        statementDate,
+        statementBalance: Number(statementBalance || 0),
+        bankCharges: Number(bankCharges || 0),
+        costCenterId: reconCostCenterId || undefined,
+        clearedLineIds: selectedLineIds,
+        notes: reconNotes || undefined,
+      });
+    },
+    onSuccess: (res: any) => {
+      toast.success(`تم اعتماد التسوية البنكية بنجاح${res?.adjustmentJournalEntryNo ? ` وتوليد قيد العمولات ${res.adjustmentJournalEntryNo}` : ''}`);
+      setSelectedLineIds([]);
+      setBankCharges('0');
+      setReconNotes('');
+      qc.invalidateQueries({ queryKey: ['bank-reconciliation-items'] });
+      qc.invalidateQueries({ queryKey: ['bank-reconciliations'] });
+      qc.invalidateQueries({ queryKey: ['bank-accounts-hub'] });
+      qc.invalidateQueries({ queryKey: ['treasury-accounts'] });
+      qc.invalidateQueries({ queryKey: ['journals'] });
+      qc.invalidateQueries({ queryKey: ['accounts'] });
+    },
+    onError: (e) => toast.error(e),
+  });
+
   const base = useBaseCurrency();
+
+  const filteredBanks = useMemo(() => {
+    const q = bankSearch.trim().toLowerCase();
+    if (!q) return bankAccounts;
+    return bankAccounts.filter((b: any) =>
+      [b.code, b.name, b.bankName, b.iban, b.accountNumber, b.glAccountCode].some((f) => String(f || '').toLowerCase().includes(q)),
+    );
+  }, [bankAccounts, bankSearch]);
+
+  const bankCharts = useMemo(() => {
+    const top = bankAccounts.slice(0, 8);
+    return {
+      categories: top.map((b: any) => b.name || b.code),
+      balances: top.map((b: any) => Number(Number(b.balance || 0).toFixed(2))),
+      inflows: top.map((b: any) => Number(Number(b.totalInflows || 0).toFixed(2))),
+      outflows: top.map((b: any) => Number(Number(b.totalOutflows || 0).toFixed(2))),
+      donut: top
+        .filter((b: any) => Number(b.balance || 0) > 0)
+        .map((b: any) => ({ name: b.name, value: Number(Number(b.balance || 0).toFixed(2)) })),
+    };
+  }, [bankAccounts]);
+
+  const reconCalc = useMemo(() => {
+    const bookBal = Number(reconItemsData?.bookBalance || 0);
+    const charges = Number(bankCharges || 0);
+    const adjustedBook = Math.round((bookBal - charges) * 100) / 100;
+    const stmtBal = statementBalance === '' ? adjustedBook : Number(statementBalance || 0);
+    const variance = Math.round((stmtBal - adjustedBook) * 100) / 100;
+    const allItems: any[] = Array.isArray(reconItemsData?.items) ? reconItemsData.items : [];
+    const selectedSet = new Set(selectedLineIds);
+    const selectedSum = allItems
+      .filter((it) => selectedSet.has(it.lineId))
+      .reduce((s, it) => s + Number(it.netAmount || 0), 0);
+    return { bookBal, charges, adjustedBook, stmtBal, variance, selectedSum: Math.round(selectedSum * 100) / 100, items: allItems };
+  }, [reconItemsData, bankCharges, statementBalance, selectedLineIds]);
 
   const stats = useMemo(() => {
     const banksOnly = bankAccounts.filter((b: any) => b.kind === 'BANK');
@@ -319,198 +451,578 @@ export function BanksHubPage() {
         </div>
       </div>
 
+      {/* Interactive Module Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1.5 shadow-sm">
+          {[
+            { id: 'directory' as const, label: `دليل البنوك والخزائن والسيولة (${bankAccounts.length})`, icon: Landmark },
+            { id: 'transfers' as const, label: `التحويلات وصرافة العملات (${recentTransfers.length})`, icon: ArrowLeftRight },
+            { id: 'reconciliation' as const, label: 'المطابقة والتسوية البنكية', icon: Scale },
+          ].map((t) => {
+            const Icon = t.icon;
+            const active = tab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-extrabold transition-all ${
+                  active
+                    ? 'bg-gradient-to-l from-indigo-600 to-blue-600 text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Icon className="size-3.5" />
+                {t.label}
+              </button>
+            );
+          })}
+        </div>
+        {tab === 'directory' && (
+          <div className="relative w-64">
+            <Search className="absolute start-2.5 top-2.5 size-4 text-slate-400" />
+            <input
+              type="text"
+              value={bankSearch}
+              onChange={(e) => setBankSearch(e.target.value)}
+              placeholder="بحث باسم البنك، الكود، أو IBAN..."
+              className="input ps-8 h-9 text-xs"
+            />
+          </div>
+        )}
+      </div>
+
       {isLoading ? (
         <div className="p-12 text-center"><Loading /></div>
       ) : error ? (
         <div className="p-8"><ErrorState error={error} /></div>
       ) : (
         <div className="space-y-6">
-          {/* Section 1: Registered Bank Accounts Table */}
-          <div className="card bg-white border border-slate-200 shadow-sm rounded-xl overflow-hidden p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-black text-slate-950 dark:text-white flex items-center gap-2">
-                <Landmark className="size-4 text-blue-600" />
-                دليل الحسابات البنكية والخزائن المعتمدة (Bank Accounts Directory)
-              </h3>
-              <span className="text-xs text-slate-500 font-mono">
-                إجمالي الحسابات: <strong>{bankAccounts.length}</strong>
-              </span>
-            </div>
+          {tab === 'directory' && (
+            <>
+              {/* Interactive Bank & Cash Liquidity Charts */}
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                <ExecutiveChartCard
+                  title="مقارنة أرصدة السيولة والتدفقات النقدية"
+                  subtitle="الأرصدة الدفترية الحالية مقابل المقبوضات والمدفوعات لكل حساب"
+                  icon={BarChart3}
+                  accent="indigo"
+                  className="lg:col-span-2"
+                >
+                  <ExecutiveBarChart
+                    categories={bankCharts.categories}
+                    series={[
+                      { name: 'الرصيد الحالي', data: bankCharts.balances, color: '#2563eb', colorEnd: '#4f46e5' },
+                      { name: 'المقبوضات', data: bankCharts.inflows, color: '#10b981', colorEnd: '#059669' },
+                      { name: 'المدفوعات', data: bankCharts.outflows, color: '#f59e0b', colorEnd: '#d97706' },
+                    ]}
+                    height={220}
+                    unit={base}
+                    emptyText="لا توجد حسابات بنكية مسجلة بعد"
+                  />
+                </ExecutiveChartCard>
 
-            <div className="overflow-x-auto custom-scrollbar">
-              <table className="table w-full text-right text-xs">
-                <thead className="bg-slate-50/80 border-b border-slate-200 font-bold text-slate-700">
-                  <tr>
-                    <th className="py-3 px-4">كود الحساب</th>
-                    <th className="py-3 px-4">اسم الحساب البنكي / الخزينة</th>
-                    <th className="py-3 px-4">اسم البنك والمؤسسة</th>
-                    <th className="py-3 px-4 text-center">النوع</th>
-                    <th className="py-3 px-4 text-center">العملة</th>
-                    <th className="py-3 px-4">رقم الآيبان IBAN / الحساب</th>
-                    <th className="py-3 px-4">حساب الأستاذ العام (GL)</th>
-                    <th className="py-3 px-4 text-center font-bold">الرصيد الدفتري</th>
-                    <th className="py-3 px-4 text-center">الحالة</th>
-                    <th className="py-3 px-4 text-center">الإجراءات التشغيلية</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {bankAccounts.map((b: BankAccount) => (
-                    <tr key={b.id} className="hover:bg-slate-50/60">
-                      <td className="py-3 px-4 font-mono font-bold text-blue-600">{b.code}</td>
-                      <td className="py-3 px-4 font-bold text-slate-900">{b.name}</td>
-                      <td className="py-3 px-4 text-slate-700">{b.bankName || 'الخزينة المركزية'}</td>
-                      <td className="py-3 px-4 text-center">
-                        <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-slate-100 text-slate-700">
-                          {b.kind === 'BANK' ? 'حساب بنكي' : 'خزينة نقدية'}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-center">
-                        <span className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold ${
-                          b.currencyCode === 'SAR' ? 'bg-blue-100 text-blue-800' : 'bg-emerald-100 text-emerald-800'
-                        }`}>
-                          {b.currencyCode}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 font-mono text-slate-600">
-                        {b.iban || b.accountNumber || '—'}
-                      </td>
-                      <td className="py-3 px-4">
-                        <span className="font-mono text-slate-500 font-bold">{b.glAccountCode}</span> — {b.glAccountNameAr}
-                      </td>
-                      <td className="py-3 px-4 text-center font-mono font-bold text-slate-900">
-                        {money(b.balance)} {b.currencyCode}
-                      </td>
-                      <td className="py-3 px-4 text-center">
-                        <Badge color={b.isActive ? 'green' : 'slate'}>
-                          {b.isActive ? 'نشط' : 'معطل'}
-                        </Badge>
-                      </td>
-                      <td className="py-3 px-4 text-center">
-                        <div className="flex items-center justify-center gap-1.5">
-                          <Link
-                            to={`/reports/account-statement?accountId=${b.glAccountId}`}
-                            className="btn btn-ghost text-[11px] py-1 px-2 text-blue-600 hover:bg-blue-50 font-bold whitespace-nowrap"
-                          >
-                            كشف حساب
-                          </Link>
-                          <RowActionBar
-                            onPreview={() => ExportEngine.openDetailPreview(buildBankDoc(b))}
-                            onPrint={() => void ExportEngine.printDetail(buildBankDoc(b))}
-                            onPdf={() => void ExportEngine.exportDetailPdf(buildBankDoc(b))}
-                            onExcel={() => void ExportEngine.exportDetailExcel(buildBankDoc(b))}
-                            onEdit={() => {
-                              setEditingBank(b);
-                              setNewBankModalOpen(true);
-                            }}
-                            editTitle="تعديل بيانات الحساب البنكي"
-                            onDelete={() => setDeletingBank(b)}
-                            deleteTitle="حذف الحساب البنكي"
-                          />
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Section 2: Recent Bank Transfers & Operations Ledger */}
-          <div className="card bg-white border border-slate-200 shadow-sm rounded-xl overflow-hidden p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-black text-slate-950 dark:text-white flex items-center gap-2">
-                <ArrowLeftRight className="size-4 text-indigo-600" />
-                سجل التحويلات البنكية وصرافة العملات الدولية (Inter-Bank Transfers & FX Ledger)
-              </h3>
-              <button
-                onClick={() => setTransferModalOpen(true)}
-                className="btn btn-secondary text-xs flex items-center gap-1.5"
-              >
-                <Plus className="size-3.5" />
-                تحويل جديد
-              </button>
-            </div>
-
-            {recentTransfers.length === 0 ? (
-              <div className="p-8 border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
-                <EmptyState
-                  text="لا توجد تحويلات بنكية مسجلة حتى الآن."
-                  action={
-                    <button
-                      onClick={() => setTransferModalOpen(true)}
-                      className="btn-primary text-xs inline-flex items-center gap-1.5 mt-2"
-                    >
-                      <Plus className="size-3.5" />
-                      إجراء أول تحويل بنكي
-                    </button>
-                  }
-                />
+                <ExecutiveChartCard
+                  title="توزيع السيولة النقدية على الحسابات"
+                  subtitle="الحصة النسبية لكل بنك وخزينة"
+                  icon={PieChart}
+                  accent="emerald"
+                >
+                  <ExecutiveDonutChart
+                    data={bankCharts.donut}
+                    height={220}
+                    unit={base}
+                    emptyText="الأرصدة صفرية"
+                  />
+                </ExecutiveChartCard>
               </div>
-            ) : (
-              <div className="overflow-x-auto custom-scrollbar">
-                <table className="table w-full text-right text-xs">
-                  <thead className="bg-slate-50/80 border-b border-slate-200 font-bold text-slate-700">
-                    <tr>
-                      <th className="py-3 px-4">التاريخ</th>
-                      <th className="py-3 px-4">رقم الإشعار / السويفت</th>
-                      <th className="py-3 px-4">الحساب المحول منه (المصدر)</th>
-                      <th className="py-3 px-4">الحساب المستلم (الهدف)</th>
-                      <th className="py-3 px-4 text-center font-bold">المبلغ المصروف</th>
-                      <th className="py-3 px-4 text-center">سعر الصرف</th>
-                      <th className="py-3 px-4 text-center font-bold">المبلغ المستلم</th>
-                      <th className="py-3 px-4 text-center">العمولة البنكية</th>
-                      <th className="py-3 px-4 text-center">قيد اليومية</th>
-                      <th className="py-3 px-4 text-center">الحالة</th>
-                      <th className="py-3 px-4 text-center">إجراءات</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {recentTransfers.map((trf: any) => (
-                      <tr key={trf.id} className="hover:bg-slate-50/60">
-                        <td className="py-3 px-4 font-mono">{date(trf.transferDate)}</td>
-                        <td className="py-3 px-4 font-mono font-bold text-slate-700">{trf.reference}</td>
-                        <td className="py-3 px-4 font-semibold text-slate-900">{trf.sourceBankName}</td>
-                        <td className="py-3 px-4 font-semibold text-slate-900">{trf.targetBankName}</td>
-                        <td className="py-3 px-4 text-center font-mono font-bold text-blue-900">
-                          {money(trf.sourceAmount)} {trf.sourceCurrency}
-                        </td>
-                        <td className="py-3 px-4 text-center font-mono font-semibold text-cyan-800">
-                          {trf.exchangeRate}
-                        </td>
-                        <td className="py-3 px-4 text-center font-mono font-bold text-emerald-700">
-                          {money(trf.targetAmount)} {trf.targetCurrency}
-                        </td>
-                        <td className="py-3 px-4 text-center font-mono text-slate-500">
-                          {trf.bankFee > 0 ? `${money(trf.bankFee)} ${trf.sourceCurrency || 'SAR'}` : '—'}
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <JournalLinkBadge entryId={trf.journalEntryId} entryNo={trf.journalEntryNo} compact />
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <Badge color={trf.status === 'CANCELLED' ? 'red' : 'green'}>
-                            {trf.status === 'CANCELLED' ? 'ملغى ومعكوس' : 'مرحّل'}
-                          </Badge>
-                        </td>
-                        <td className="py-3 px-4 text-center">
-                          <RowActionBar
-                            className="justify-center"
-                            onView={() => setPrintTransfer(trf)}
-                            viewTitle="عرض سند التحويل"
-                            onPreview={() => ExportEngine.openDetailPreview(buildTransferDoc(trf))}
-                            onPrint={() => void ExportEngine.printDetail(buildTransferDoc(trf))}
-                            onPdf={() => void ExportEngine.exportDetailPdf(buildTransferDoc(trf))}
-                            onExcel={() => void ExportEngine.exportDetailExcel(buildTransferDoc(trf))}
-                            onDelete={trf.status !== 'CANCELLED' ? () => setCancellingTransfer(trf) : undefined}
-                            deleteTitle="إلغاء التحويل وعكس القيد المحاسبي"
-                          />
-                        </td>
+
+              {/* Section 1: Registered Bank Accounts Table */}
+              <div className="card bg-white border border-slate-200 shadow-sm rounded-xl overflow-hidden p-6">
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="text-sm font-black text-slate-950 dark:text-white flex items-center gap-2">
+                    <Landmark className="size-4 text-blue-600" />
+                    دليل الحسابات البنكية والخزائن المعتمدة (Bank Accounts Directory)
+                  </h3>
+                  <span className="text-xs text-slate-500 font-mono">
+                    المعروض: <strong>{filteredBanks.length}</strong> من <strong>{bankAccounts.length}</strong>
+                  </span>
+                </div>
+
+                <div className="overflow-x-auto custom-scrollbar">
+                  <table className="table w-full text-right text-xs">
+                    <thead className="bg-slate-50/80 border-b border-slate-200 font-bold text-slate-700">
+                      <tr>
+                        <th className="py-3 px-4">كود الحساب</th>
+                        <th className="py-3 px-4">اسم الحساب البنكي / الخزينة</th>
+                        <th className="py-3 px-4">اسم البنك والمؤسسة</th>
+                        <th className="py-3 px-4 text-center">النوع</th>
+                        <th className="py-3 px-4 text-center">العملة</th>
+                        <th className="py-3 px-4">رقم الآيبان IBAN / الحساب</th>
+                        <th className="py-3 px-4">حساب الأستاذ العام (GL)</th>
+                        <th className="py-3 px-4 text-center font-bold">الرصيد الدفتري</th>
+                        <th className="py-3 px-4 text-center">الحالة</th>
+                        <th className="py-3 px-4 text-center">الإجراءات التشغيلية</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredBanks.map((b: BankAccount) => {
+                        const cleanIban = String(b.iban || '').replace(/\s+/g, '');
+                        const hasValidIban = b.kind === 'CASH' || (cleanIban.length >= 15 && /^[A-Z]{2}\d{2}/.test(cleanIban));
+                        return (
+                          <tr key={b.id} className="hover:bg-slate-50/60">
+                            <td className="py-3 px-4 font-mono font-bold text-blue-600">{b.code}</td>
+                            <td className="py-3 px-4 font-bold text-slate-900">{b.name}</td>
+                            <td className="py-3 px-4 text-slate-700">{b.bankName || 'الخزينة المركزية'}</td>
+                            <td className="py-3 px-4 text-center">
+                              <span className="px-2 py-0.5 rounded text-[11px] font-bold bg-slate-100 text-slate-700">
+                                {b.kind === 'BANK' ? 'حساب بنكي' : 'خزينة نقدية'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <span className={`px-2 py-0.5 rounded text-[11px] font-mono font-bold ${
+                                b.currencyCode === 'SAR' ? 'bg-blue-100 text-blue-800' : 'bg-emerald-100 text-emerald-800'
+                              }`}>
+                                {b.currencyCode}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 font-mono text-slate-600">
+                              <div>{b.iban || b.accountNumber || '—'}</div>
+                              {b.kind === 'BANK' && b.iban && (
+                                <span className={`inline-block text-[10px] px-1.5 rounded ${hasValidIban ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
+                                  {hasValidIban ? 'IBAN مكتمل' : 'تحقق من IBAN'}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3 px-4">
+                              <span className="font-mono text-slate-500 font-bold">{b.glAccountCode}</span> — {b.glAccountNameAr}
+                            </td>
+                            <td className="py-3 px-4 text-center font-mono font-bold text-slate-900">
+                              {money(b.balance)} {b.currencyCode}
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <Badge color={b.isActive ? 'green' : 'slate'}>
+                                {b.isActive ? 'نشط' : 'معطل'}
+                              </Badge>
+                            </td>
+                            <td className="py-3 px-4 text-center">
+                              <div className="flex items-center justify-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReconBankId(b.id);
+                                    setSelectedLineIds([]);
+                                    setTab('reconciliation');
+                                  }}
+                                  className="px-2 py-1 rounded bg-indigo-50 text-indigo-700 hover:bg-indigo-100 text-[11px] font-bold whitespace-nowrap"
+                                  title="بدء مطابقة وتسوية كشف حساب هذا البنك"
+                                >
+                                  مطابقة
+                                </button>
+                                <Link
+                                  to={`/reports/account-statement?accountId=${b.glAccountId}`}
+                                  className="btn btn-ghost text-[11px] py-1 px-2 text-blue-600 hover:bg-blue-50 font-bold whitespace-nowrap"
+                                >
+                                  كشف حساب
+                                </Link>
+                                <RowActionBar
+                                  onPreview={() => ExportEngine.openDetailPreview(buildBankDoc(b))}
+                                  onPrint={() => void ExportEngine.printDetail(buildBankDoc(b))}
+                                  onPdf={() => void ExportEngine.exportDetailPdf(buildBankDoc(b))}
+                                  onExcel={() => void ExportEngine.exportDetailExcel(buildBankDoc(b))}
+                                  onEdit={() => {
+                                    setEditingBank(b);
+                                    setNewBankModalOpen(true);
+                                  }}
+                                  editTitle="تعديل بيانات الحساب البنكي"
+                                  onDelete={() => setDeletingBank(b)}
+                                  deleteTitle="حذف الحساب البنكي"
+                                />
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            )}
-          </div>
+            </>
+          )}
+
+          {tab === 'transfers' && (
+            /* Section 2: Recent Bank Transfers & Operations Ledger */
+            <div className="card bg-white border border-slate-200 shadow-sm rounded-xl overflow-hidden p-6">
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="text-sm font-black text-slate-950 dark:text-white flex items-center gap-2">
+                  <ArrowLeftRight className="size-4 text-indigo-600" />
+                  سجل التحويلات البنكية وصرافة العملات الدولية (Inter-Bank Transfers & FX Ledger)
+                </h3>
+                <button
+                  onClick={() => setTransferModalOpen(true)}
+                  className="btn btn-secondary text-xs flex items-center gap-1.5"
+                >
+                  <Plus className="size-3.5" />
+                  تحويل جديد
+                </button>
+              </div>
+
+              {recentTransfers.length === 0 ? (
+                <div className="p-8 border border-dashed border-slate-200 rounded-xl bg-slate-50/50">
+                  <EmptyState
+                    text="لا توجد تحويلات بنكية مسجلة حتى الآن."
+                    action={
+                      <button
+                        onClick={() => setTransferModalOpen(true)}
+                        className="btn-primary text-xs inline-flex items-center gap-1.5 mt-2"
+                      >
+                        <Plus className="size-3.5" />
+                        إجراء أول تحويل بنكي
+                      </button>
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="overflow-x-auto custom-scrollbar">
+                  <table className="table w-full text-right text-xs">
+                    <thead className="bg-slate-50/80 border-b border-slate-200 font-bold text-slate-700">
+                      <tr>
+                        <th className="py-3 px-4">التاريخ</th>
+                        <th className="py-3 px-4">رقم الإشعار / السويفت</th>
+                        <th className="py-3 px-4">الحساب المحول منه (المصدر)</th>
+                        <th className="py-3 px-4">الحساب المستلم (الهدف)</th>
+                        <th className="py-3 px-4 text-center font-bold">المبلغ المصروف</th>
+                        <th className="py-3 px-4 text-center">سعر الصرف</th>
+                        <th className="py-3 px-4 text-center font-bold">المبلغ المستلم</th>
+                        <th className="py-3 px-4 text-center">العمولة البنكية</th>
+                        <th className="py-3 px-4 text-center">قيد اليومية</th>
+                        <th className="py-3 px-4 text-center">الحالة</th>
+                        <th className="py-3 px-4 text-center">إجراءات</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {recentTransfers.map((trf: any) => (
+                        <tr key={trf.id} className="hover:bg-slate-50/60">
+                          <td className="py-3 px-4 font-mono">{date(trf.transferDate)}</td>
+                          <td className="py-3 px-4 font-mono font-bold text-slate-700">{trf.reference}</td>
+                          <td className="py-3 px-4 font-semibold text-slate-900">{trf.sourceBankName}</td>
+                          <td className="py-3 px-4 font-semibold text-slate-900">{trf.targetBankName}</td>
+                          <td className="py-3 px-4 text-center font-mono font-bold text-blue-900">
+                            {money(trf.sourceAmount)} {trf.sourceCurrency}
+                          </td>
+                          <td className="py-3 px-4 text-center font-mono font-semibold text-cyan-800">
+                            {trf.exchangeRate}
+                          </td>
+                          <td className="py-3 px-4 text-center font-mono font-bold text-emerald-700">
+                            {money(trf.targetAmount)} {trf.targetCurrency}
+                          </td>
+                          <td className="py-3 px-4 text-center font-mono text-slate-500">
+                            {trf.bankFee > 0 ? `${money(trf.bankFee)} ${trf.sourceCurrency || 'SAR'}` : '—'}
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            <JournalLinkBadge entryId={trf.journalEntryId} entryNo={trf.journalEntryNo} compact />
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            <Badge color={trf.status === 'CANCELLED' ? 'red' : 'green'}>
+                              {trf.status === 'CANCELLED' ? 'ملغى ومعكوس' : 'مرحّل'}
+                            </Badge>
+                          </td>
+                          <td className="py-3 px-4 text-center">
+                            <RowActionBar
+                              className="justify-center"
+                              onView={() => setPrintTransfer(trf)}
+                              viewTitle="عرض سند التحويل"
+                              onPreview={() => ExportEngine.openDetailPreview(buildTransferDoc(trf))}
+                              onPrint={() => void ExportEngine.printDetail(buildTransferDoc(trf))}
+                              onPdf={() => void ExportEngine.exportDetailPdf(buildTransferDoc(trf))}
+                              onExcel={() => void ExportEngine.exportDetailExcel(buildTransferDoc(trf))}
+                              onDelete={trf.status !== 'CANCELLED' ? () => setCancellingTransfer(trf) : undefined}
+                              deleteTitle="إلغاء التحويل وعكس القيد المحاسبي"
+                            />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === 'reconciliation' && (
+            /* Section 3: Full Bank Reconciliation Workspace */
+            <div className="space-y-5">
+              <div className="card bg-white border border-slate-200 shadow-sm rounded-xl p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-black text-slate-950 dark:text-white flex items-center gap-2">
+                      <Scale className="size-4 text-indigo-600" />
+                      التسوية والمطابقة البنكية لكشوف الحساب (Bank Reconciliation Workspace)
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      طابق حركات الأستاذ العام لحساب البنك مع رصيد كشف الحساب الفعلي، وسجل العمولات البنكية (حساب 50402) آلياً مع ربطها بمركز التكلفة.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Badge color={Math.abs(reconCalc.variance) < 0.01 ? 'green' : 'amber'}>
+                      {Math.abs(reconCalc.variance) < 0.01 ? 'متطابق 100% (0.00)' : `فرق مطابقة: ${money(reconCalc.variance)}`}
+                    </Badge>
+                  </div>
+                </div>
+
+                {/* Statement Input Strip */}
+                <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-3 bg-slate-50/80 dark:bg-slate-900/40 p-4 rounded-xl border border-slate-200 dark:border-slate-800 text-xs">
+                  <Field label="الحساب البنكي / الخزينة" required className="lg:col-span-2">
+                    <select
+                      className="input w-full font-bold"
+                      value={effectiveReconBankId}
+                      onChange={(e) => {
+                        setReconBankId(e.target.value);
+                        setSelectedLineIds([]);
+                      }}
+                    >
+                      {bankAccounts.map((b: BankAccount) => (
+                        <option key={b.id} value={b.id}>{b.code} — {b.name} ({b.currencyCode})</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="تاريخ كشف البنك" required>
+                    <input
+                      type="date"
+                      dir="ltr"
+                      lang="en"
+                      className="input w-full font-mono"
+                      value={statementDate}
+                      onChange={(e) => setStatementDate(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="رصيد كشف البنك الفعلي" required>
+                    <input
+                      type="number"
+                      step="any"
+                      dir="ltr"
+                      placeholder={reconCalc.adjustedBook.toFixed(2)}
+                      className="input w-full font-mono font-bold"
+                      value={statementBalance}
+                      onChange={(e) => setStatementBalance(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="عمولات ورسوم بنكية">
+                    <input
+                      type="number"
+                      step="any"
+                      dir="ltr"
+                      className="input w-full font-mono"
+                      value={bankCharges}
+                      onChange={(e) => setBankCharges(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="مركز التكلفة (للعمولات)">
+                    <select
+                      className="input w-full"
+                      value={reconCostCenterId}
+                      onChange={(e) => setReconCostCenterId(e.target.value)}
+                    >
+                      <option value="">عام / بدون مركز</option>
+                      {costCenters.map((cc: any) => (
+                        <option key={cc.id} value={cc.id}>{cc.code} — {cc.nameAr}</option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="ملاحظات التسوية والمطابقة" className="md:col-span-2 lg:col-span-4">
+                    <input
+                      className="input w-full"
+                      placeholder="مثال: مطابقة كشف حساب شهر نوفمبر وإثبات رسوم التحويلات..."
+                      value={reconNotes}
+                      onChange={(e) => setReconNotes(e.target.value)}
+                    />
+                  </Field>
+                  <div className="md:col-span-1 lg:col-span-2 flex items-end justify-end">
+                    <button
+                      type="button"
+                      disabled={reconcileMut.isPending || !effectiveReconBankId}
+                      onClick={() => reconcileMut.mutate()}
+                      className="btn-primary w-full justify-center text-xs flex items-center gap-1.5"
+                    >
+                      {reconcileMut.isPending ? <Spinner className="size-3.5" /> : <FileCheck className="size-3.5" />}
+                      اعتماد وترحيل التسوية البنكية
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live Reconciliation Calculator KPIs */}
+                <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+                  <div className="rounded-xl border border-slate-200 p-3 bg-white dark:bg-slate-900">
+                    <div className="text-slate-500">الرصيد الدفتري بالأستاذ</div>
+                    <div className="font-mono text-base font-black text-slate-900 dark:text-white mt-1">{money(reconCalc.bookBal)}</div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 p-3 bg-white dark:bg-slate-900">
+                    <div className="text-slate-500">مجموع الحركات المحددة ({selectedLineIds.length})</div>
+                    <div className="font-mono text-base font-black text-indigo-700 mt-1">{money(reconCalc.selectedSum)}</div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 p-3 bg-white dark:bg-slate-900">
+                    <div className="text-slate-500">العمولات البنكية تخصم (-)</div>
+                    <div className="font-mono text-base font-black text-amber-700 mt-1">{money(reconCalc.charges)}</div>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 p-3 bg-white dark:bg-slate-900">
+                    <div className="text-slate-500">الرصيد الدفتري المعدل</div>
+                    <div className="font-mono text-base font-black text-emerald-700 mt-1">{money(reconCalc.adjustedBook)}</div>
+                  </div>
+                  <div className={`rounded-xl border p-3 ${Math.abs(reconCalc.variance) < 0.01 ? 'border-emerald-300 bg-emerald-50/70 text-emerald-900' : 'border-amber-300 bg-amber-50/80 text-amber-900'}`}>
+                    <div className="font-bold">فارق التسوية (الكشف − المعدل)</div>
+                    <div className="font-mono text-base font-black mt-1">{money(reconCalc.variance)}</div>
+                  </div>
+                </div>
+
+                {/* GL Bank Movements Checklist */}
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-slate-50/80 dark:bg-slate-900/50 border-b border-slate-200 dark:border-slate-800">
+                    <div className="flex items-center gap-2 text-xs font-bold">
+                      <CheckCircle2 className="size-4 text-emerald-600" />
+                      <span>حركات دفتر الأستاذ لحساب البنك ({reconItemsData?.items?.length || 0} حركة)</span>
+                      <span className="text-slate-500 font-normal">
+                        ({reconItemsData?.unreconciledCount || 0} معلّقة بانتظار المطابقة)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        className="btn-secondary text-[11px] py-1 px-2.5"
+                        onClick={() => {
+                          const pendingIds = reconCalc.items.filter((i) => !i.reconciled).map((i) => i.lineId);
+                          setSelectedLineIds(pendingIds);
+                        }}
+                      >
+                        تحديد كافة المعلّقة
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost text-[11px] py-1 px-2.5"
+                        onClick={() => setSelectedLineIds([])}
+                      >
+                        مسح التحديد
+                      </button>
+                    </div>
+                  </div>
+
+                  {isReconItemsLoading ? (
+                    <div className="p-8 text-center"><Loading /></div>
+                  ) : reconCalc.items.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500">لا توجد قيود مرحّلة على هذا الحساب البنكي حتى الآن.</div>
+                  ) : (
+                    <div className="max-h-80 overflow-auto">
+                      <table className="table w-full text-right text-xs">
+                        <thead className="bg-slate-50/90 sticky top-0 border-b border-slate-200 font-bold text-slate-700">
+                          <tr>
+                            <th className="py-2.5 px-3 w-10 text-center">مطابق</th>
+                            <th className="py-2.5 px-3">التاريخ</th>
+                            <th className="py-2.5 px-3">رقم القيد</th>
+                            <th className="py-2.5 px-3">المرجع</th>
+                            <th className="py-2.5 px-3">البيان</th>
+                            <th className="py-2.5 px-3 text-center">وارد / مدين (+)</th>
+                            <th className="py-2.5 px-3 text-center">صادر / دائن (-)</th>
+                            <th className="py-2.5 px-3 text-center">حالة المطابقة</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {reconCalc.items.map((item: any) => {
+                            const checked = selectedLineIds.includes(item.lineId);
+                            return (
+                              <tr key={item.lineId} className={item.reconciled ? 'bg-emerald-50/30 text-slate-500' : 'hover:bg-indigo-50/30'}>
+                                <td className="py-2 px-3 text-center">
+                                  <input
+                                    type="checkbox"
+                                    disabled={item.reconciled}
+                                    checked={item.reconciled || checked}
+                                    onChange={(e) => {
+                                      setSelectedLineIds((prev) =>
+                                        e.target.checked ? [...prev, item.lineId] : prev.filter((x) => x !== item.lineId),
+                                      );
+                                    }}
+                                  />
+                                </td>
+                                <td className="py-2 px-3 font-mono">{date(item.entryDate)}</td>
+                                <td className="py-2 px-3"><JournalLinkBadge entryId={item.journalEntryId} entryNo={item.entryNo} compact /></td>
+                                <td className="py-2 px-3 font-mono text-slate-600">{item.reference || '—'}</td>
+                                <td className="py-2 px-3 max-w-xs truncate">{item.description}</td>
+                                <td className="py-2 px-3 text-center font-mono text-emerald-700 font-bold">{item.debit > 0 ? money(item.debit) : '—'}</td>
+                                <td className="py-2 px-3 text-center font-mono text-rose-700 font-bold">{item.credit > 0 ? money(item.credit) : '—'}</td>
+                                <td className="py-2 px-3 text-center">
+                                  <Badge color={item.reconciled ? 'green' : checked ? 'blue' : 'amber'}>
+                                    {item.reconciled ? 'تمت مطابقتها' : checked ? 'محددة للاعتماد' : 'معلّقة'}
+                                  </Badge>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Reconciliation History */}
+              <div className="card bg-white border border-slate-200 shadow-sm rounded-xl overflow-hidden p-6">
+                <h4 className="text-sm font-black text-slate-900 mb-3 flex items-center gap-2">
+                  <FileCheck className="size-4 text-emerald-600" />
+                  سجل التسويات البنكية المعتمدة (Reconciliations History)
+                </h4>
+                {reconHistory.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-xl">
+                    لم يتم ترحيل تسويات بنكية لهذا الحساب بعد.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="table w-full text-right text-xs">
+                      <thead className="bg-slate-50/80 border-b border-slate-200 font-bold text-slate-700">
+                        <tr>
+                          <th className="py-2.5 px-3">تاريخ الكشف</th>
+                          <th className="py-2.5 px-3">الحساب البنكي</th>
+                          <th className="py-2.5 px-3 text-center">رصيد الكشف الفعلي</th>
+                          <th className="py-2.5 px-3 text-center">الرصيد الدفتري المعدل</th>
+                          <th className="py-2.5 px-3 text-center">العمولات البنكية</th>
+                          <th className="py-2.5 px-3 text-center">فرق التسوية</th>
+                          <th className="py-2.5 px-3 text-center">قيد العمولات</th>
+                          <th className="py-2.5 px-3 text-center">الحالة</th>
+                          <th className="py-2.5 px-3 text-center">بيان التسوية</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {reconHistory.map((rec: any) => (
+                          <tr key={rec.id} className="hover:bg-slate-50/60">
+                            <td className="py-2.5 px-3 font-mono">{date(rec.statementDate)}</td>
+                            <td className="py-2.5 px-3 font-bold">{rec.bankAccountName}</td>
+                            <td className="py-2.5 px-3 text-center font-mono font-bold text-blue-800">{money(rec.statementBalance)}</td>
+                            <td className="py-2.5 px-3 text-center font-mono font-bold text-emerald-700">{money(rec.clearedBalance || rec.bookBalance)}</td>
+                            <td className="py-2.5 px-3 text-center font-mono text-amber-700">{money(rec.bankCharges || 0)}</td>
+                            <td className="py-2.5 px-3 text-center font-mono font-bold">{money(rec.difference || 0)}</td>
+                            <td className="py-2.5 px-3 text-center">
+                              <JournalLinkBadge entryId={rec.adjustmentJournalEntryId} entryNo={rec.adjustmentJournalEntryNo} compact />
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              <Badge color={Math.abs(Number(rec.difference || 0)) < 0.01 ? 'green' : 'amber'}>
+                                {Math.abs(Number(rec.difference || 0)) < 0.01 ? 'متطابق' : 'مرحّل بفارق'}
+                              </Badge>
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              <RowActionBar
+                                className="justify-center"
+                                onPreview={() => ExportEngine.openDetailPreview(buildReconDoc(rec))}
+                                onPrint={() => void ExportEngine.printDetail(buildReconDoc(rec))}
+                                onPdf={() => void ExportEngine.exportDetailPdf(buildReconDoc(rec))}
+                                onExcel={() => void ExportEngine.exportDetailExcel(buildReconDoc(rec))}
+                              />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

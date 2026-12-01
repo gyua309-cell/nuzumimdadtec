@@ -4,6 +4,8 @@
  * API fallback, AuthProvider, TopBar, Sidebar, and CompanyPage.
  */
 
+import { notifyRealtimeEntityWrite } from './realtime-sync';
+
 export interface CompanyData {
   id: string;
   code: string;
@@ -78,6 +80,7 @@ export function saveStoredCompany(patch: Partial<CompanyData>): CompanyData {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
       window.dispatchEvent(new CustomEvent('idham_company_updated', { detail: updated }));
       window.dispatchEvent(new CustomEvent('azm_company_updated', { detail: updated }));
+      notifyRealtimeEntityWrite('__company__', [updated]);
     } catch (err) {
       console.error('Failed to save company to localStorage:', err);
     }

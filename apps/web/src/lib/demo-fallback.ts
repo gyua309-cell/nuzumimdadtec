@@ -100,6 +100,12 @@ import {
   settleVatReturnPeriod,
   syncAllOperationalJournals,
   topUpCustodyTransfer,
+  transferAssetCustody,
+  addAssetMaintenanceLog,
+  deleteAssetMaintenanceLog,
+  updateCustodyItem,
+  deleteCustodyItem,
+  cancelCustodyItem,
   updatePurchaseInvoiceItem,
   updateSalesInvoice,
   executeInterBankTransfer,
@@ -143,6 +149,7 @@ import {
   getEnrichedTreasuryAccounts,
   getTreasuryOverview,
   listBankReconciliations,
+  getBankReconciliationCandidates,
   listCheques,
   listTreasuryVouchers,
   postTreasuryVoucher,
@@ -456,8 +463,9 @@ function filterInvoicesByQuery(items: any[], path: string, opts?: { isZatca?: bo
   const qStr = path.includes('?') ? path.split('?')[1] : '';
   const params = new URLSearchParams(qStr);
   const statusFilter = params.get('status');
+  const paymentStatusFilter = params.get('paymentStatus');
   const typeFilter = params.get('type');
-  const searchFilter = (params.get('search') || '').trim().toLowerCase();
+  const searchFilter = (params.get('search') || params.get('q') || '').trim().toLowerCase();
   const fromDate = params.get('from');
   const toDate = params.get('to');
   const fiscalPeriodId = params.get('fiscalPeriodId') || params.get('periodId');
@@ -484,6 +492,19 @@ function filterInvoicesByQuery(items: any[], path: string, opts?: { isZatca?: bo
     result = result.filter((i: any) => i.status === statusFilter);
   }
 
+  if (paymentStatusFilter && paymentStatusFilter !== 'ALL') {
+    const todayStr = new Date().toISOString().slice(0, 10);
+    if (paymentStatusFilter === 'OVERDUE') {
+      result = result.filter(
+        (i: any) =>
+          i.status === 'POSTED' &&
+          (i.paymentStatus || 'UNPAID') !== 'PAID' &&
+          Boolean(i.dueDate && String(i.dueDate).slice(0, 10) < todayStr),
+      );
+    } else {
+      result = result.filter((i: any) => (i.paymentStatus || 'UNPAID') === paymentStatusFilter);
+    }
+  }
   if (typeFilter && typeFilter !== 'ALL') {
     result = result.filter((i: any) => (i.invoiceType || 'TAX_INVOICE') === typeFilter);
   }
@@ -517,9 +538,13 @@ function filterInvoicesByQuery(items: any[], path: string, opts?: { isZatca?: bo
   if (searchFilter) {
     result = result.filter((i: any) =>
       String(i.invoiceNo || '').toLowerCase().includes(searchFilter) ||
-      String(i.clientName || '').toLowerCase().includes(searchFilter) ||
-      String(i.clientVatNumber || '').toLowerCase().includes(searchFilter) ||
-      String(i.zatcaUuid || '').toLowerCase().includes(searchFilter),
+      String(i.vendorInvoiceNo || '').toLowerCase().includes(searchFilter) ||
+      String(i.clientName || i.vendorName || '').toLowerCase().includes(searchFilter) ||
+      String(i.projectName || '').toLowerCase().includes(searchFilter) ||
+      String(i.clientVatNumber || i.vendorTaxNo || i.vendorVatNumber || '').toLowerCase().includes(searchFilter) ||
+      String(i.zatcaUuid || '').toLowerCase().includes(searchFilter) ||
+      String(i.notes || '').toLowerCase().includes(searchFilter) ||
+      (Array.isArray(i.lines) && i.lines.some((l: any) => String(l.description || '').toLowerCase().includes(searchFilter))),
     );
   }
 
@@ -2743,6 +2768,149 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       }
     }
 
+    if (cleanActionPath.startsWith('/cost-centers/') && method === 'DELETE') {
+      const ccId = cleanActionPath.split('/').filter(Boolean)[1];
+      const centers = getEntityList<any>('cost_centers', defaultCostCenters);
+      const target = centers.find((c) => c.id === ccId);
+      if (!target) throw new Error('مركز التكلفة غير موجود');
+      if (centers.some((c) => c.parentId === ccId)) {
+        throw new Error('لا يمكن حذف مركز تكلفة رئيسي يضم مراكز فرعية تابعة له.');
+      }
+      const jes = getEntityList<any>('journal_entries', []);
+      const usedInJe = jes.some((j) => (j.lines || []).some((l: any) => l.costCenterId === ccId));
+      if (usedInJe) {
+        throw new Error('لا يمكن حذف مركز التكلفة لارتباطه بقيود محاسبية مرحّلة؛ يمكنك تعطيله بدلاً من الحذف.');
+      }
+      deleteEntityItem('cost_centers', ccId);
+      recordAudit({ action: 'DELETE', schemaName: 'core', tableName: 'cost_centers', entityId: ccId, oldValues: target, reason: `حذف مركز تكلفة (${target.nameAr})` });
+      return { success: true };
+    }
+
+    if (cleanActionPath === '/attendance' && method === 'POST') {
+      const emps = getEntityList<any>('employees', []);
+      const emp = emps.find((e) => e.id === body?.employeeId || e.code === body?.employeeId);
+      if (!emp) throw new Error('الموظف غير موجود');
+      const workDate = String(body?.workDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+      const status = String(body?.status || 'PRESENT').toUpperCase();
+      const workedHours = Number(body?.workedHours ?? (status === 'ABSENT' ? 0 : 8));
+      const overtimeHours = Number(body?.overtimeHours ?? (status === 'OVERTIME' ? 2 : 0));
+      const lateMinutes = Number(body?.lateMinutes ?? (status === 'LATE' ? 30 : 0));
+      const period = resolvePeriodByIdOrDate(undefined, workDate);
+      const attId = uid('att');
+      let syncedVariableId: string | null = null;
+      let syncedImpactText: string | null = null;
+
+      if (body?.syncToPayroll !== false && period && period.status !== 'CLOSED') {
+        const salBase = Number(emp.basicSalary || 0);
+        const dailyRate = Math.round((salBase / 22) * 100) / 100;
+        const hourlyRate = Math.round((dailyRate / 8) * 100) / 100;
+        if (overtimeHours > 0) {
+          const otAmt = Math.round(overtimeHours * hourlyRate * 1.5 * 100) / 100;
+          const otMv = {
+            id: uid('mv'),
+            attendanceId: attId,
+            employeeId: emp.id,
+            employeeCode: emp.code,
+            employeeName: emp.fullNameAr,
+            variableTypeId: 'vt-overtime',
+            variableTypeName: 'عمل إضافي من سجل الدوام',
+            category: 'OVERTIME',
+            calcMethod: 'HOURS_RATE',
+            fiscalPeriodId: period.id,
+            periodName: period.name || '',
+            hours: overtimeHours,
+            rate: hourlyRate,
+            multiplier: '1.5',
+            computedAmount: otAmt.toFixed(2),
+            amount: otAmt.toFixed(2),
+            currencyCode: emp.salaryCurrency || 'SAR',
+            reason: `عمل إضافي مسجل بتاريخ ${workDate} (${overtimeHours} ساعة × 1.5)`,
+            status: 'APPROVED',
+            approvedAt: new Date().toISOString(),
+            createdAt: new Date().toISOString(),
+          };
+          saveEntityItem('monthly_variables', otMv);
+          syncedVariableId = otMv.id;
+          syncedImpactText = `+${otAmt.toFixed(2)} SAR إضافي`;
+        } else if (status === 'ABSENT') {
+          const dedMv = {
+            id: uid('mv'),
+            attendanceId: attId,
+            employeeId: emp.id,
+            employeeCode: emp.code,
+            employeeName: emp.fullNameAr,
+            variableTypeId: 'vt-deduction',
+            variableTypeName: 'خصم غياب يوم بدون عذر',
+            category: 'DEDUCTION',
+            calcMethod: 'DAYS_RATE',
+            fiscalPeriodId: period.id,
+            periodName: period.name || '',
+            days: 1,
+            rate: dailyRate,
+            multiplier: '1.0',
+            computedAmount: dailyRate.toFixed(2),
+            amount: dailyRate.toFixed(2),
+            currencyCode: emp.salaryCurrency || 'SAR',
+            reason: `غياب مسجل بسجل الحضور بتاريخ ${workDate}`,
+            status: 'APPROVED',
+            approvedAt: new Date().toISOString(),
+            createdAt: new Date().toISOString(),
+          };
+          saveEntityItem('monthly_variables', dedMv);
+          syncedVariableId = dedMv.id;
+          syncedImpactText = `-${dailyRate.toFixed(2)} SAR خصم غياب`;
+        }
+      }
+
+      const item = saveEntityItem('attendance_logs', {
+        id: attId,
+        employeeId: emp.id,
+        employeeCode: emp.code,
+        employeeName: emp.fullNameAr,
+        departmentName: emp.departmentName || '',
+        workDate,
+        status,
+        checkIn: body?.checkIn || (status === 'ABSENT' ? null : '09:00'),
+        checkOut: body?.checkOut || (status === 'ABSENT' ? null : '17:00'),
+        workedHours,
+        overtimeHours,
+        lateMinutes,
+        syncedVariableId,
+        syncedImpactText,
+        notes: body?.notes || null,
+        createdAt: new Date().toISOString(),
+      });
+      recordAudit({
+        action: 'RECORD_ATTENDANCE',
+        schemaName: 'hr',
+        tableName: 'attendance_logs',
+        entityId: item.id,
+        newValues: { employeeName: emp.fullNameAr, workDate, status, overtimeHours, syncedImpactText },
+        reason: `تسجيل حضور وانصراف (${emp.fullNameAr} - ${workDate})`,
+      });
+      return item;
+    }
+
+    if (cleanActionPath.startsWith('/attendance/') && method === 'DELETE') {
+      const attId = cleanActionPath.split('/').filter(Boolean)[1];
+      const existing = getEntityList<any>('attendance_logs', []).find((a) => a.id === attId);
+      if (attId) deleteEntityItem('attendance_logs', attId);
+      if (existing) {
+        const mvs = getEntityList<any>('monthly_variables', []);
+        const nextMvs = mvs.filter((m) => m.attendanceId !== attId && m.id !== existing.syncedVariableId);
+        if (nextMvs.length !== mvs.length) replaceEntityList('monthly_variables', nextMvs);
+        recordAudit({
+          action: 'DELETE_ATTENDANCE',
+          schemaName: 'hr',
+          tableName: 'attendance_logs',
+          entityId: attId,
+          oldValues: existing,
+          reason: `حذف سجل حضور للموظف ${existing.employeeName || ''}`,
+        });
+      }
+      return { success: true };
+    }
+
     if (cleanActionPath.startsWith('/leaves/') && method === 'DELETE') {
       const lvId = cleanActionPath.split('/').filter(Boolean)[1];
       const existing = getEntityList<any>('leaves', []).find((l) => l.id === lvId);
@@ -3037,6 +3205,21 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       const idx = parts.findIndex((p) => p === 'custody');
       return assignAssetCustody(parts[idx - 1], body);
     }
+    if (cleanActionPath.includes('/assets/') && cleanActionPath.endsWith('/transfer')) {
+      const parts = cleanActionPath.split('/').filter(Boolean);
+      const idx = parts.findIndex((p) => p === 'transfer');
+      return transferAssetCustody(parts[idx - 1], body);
+    }
+    if (cleanActionPath.includes('/assets/') && cleanActionPath.includes('/maintenance/') && method === 'DELETE') {
+      const parts = cleanActionPath.split('/').filter(Boolean);
+      const mIdx = parts.findIndex((p) => p === 'maintenance');
+      return deleteAssetMaintenanceLog(parts[mIdx - 1], parts[mIdx + 1]);
+    }
+    if (cleanActionPath.includes('/assets/') && cleanActionPath.endsWith('/maintenance') && method === 'POST') {
+      const parts = cleanActionPath.split('/').filter(Boolean);
+      const mIdx = parts.findIndex((p) => p === 'maintenance');
+      return addAssetMaintenanceLog(parts[mIdx - 1], body);
+    }
     if (cleanActionPath.includes('/assets/') && cleanActionPath.endsWith('/dispose')) {
       const parts = cleanActionPath.split('/').filter(Boolean);
       const idx = parts.findIndex((p) => p === 'dispose');
@@ -3083,6 +3266,17 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     if (cleanActionPath.includes('/custodies/') && cleanActionPath.endsWith('/close')) {
       const parts = cleanActionPath.split('/').filter(Boolean);
       return closeCustodyItem(parts[1], body);
+    }
+    if (cleanActionPath.includes('/custodies/') && cleanActionPath.endsWith('/cancel')) {
+      const parts = cleanActionPath.split('/').filter(Boolean);
+      return cancelCustodyItem(parts[1], body?.reason);
+    }
+    if (cleanActionPath.startsWith('/custodies/') && !cleanActionPath.includes('/report')) {
+      const parts = cleanActionPath.split('/').filter(Boolean);
+      if (parts.length === 2) {
+        if (method === 'PATCH' || method === 'PUT') return updateCustodyItem(parts[1], body);
+        if (method === 'DELETE') return deleteCustodyItem(parts[1]);
+      }
     }
     if (cleanActionPath === '/custodies' && method === 'POST') {
       return createCustodyItem(body);
@@ -4774,19 +4968,23 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
 
   // 6. Projects (المشاريع) — Unified 360° with computeDynamicProfitability & computeAssignmentEconomics
   if (path.includes('/projects')) {
+    const cleanPrjPath = path.split('?')[0].replace(/\/$/, '');
+    const pParams = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
+    const reqPeriodId = pParams.get('periodId');
+    const reqPeriod = reqPeriodId ? resolvePeriodByIdOrDate(reqPeriodId, null) : undefined;
     const projects = getEntityList('projects', []);
     const allAsg = getEntityList('assignments', []);
     const allPrices = getEntityList('service_prices', []);
     const emps = getEntityList('employees', []);
     const overheadPolicy = getOverheadPolicy();
-    const { projectList: profProjects } = computeDynamicProfitability();
+    const { projectList: profProjects } = computeDynamicProfitability(reqPeriodId ? { periodId: reqPeriodId } : {});
 
-    const singleProj: any = projects.find((p: any) => path.endsWith(`/${p.id}`) || path.endsWith(`/${p.code}`) || path.includes(`/${p.id}/`) || path.includes(`/${p.code}/`));
+    const singleProj: any = projects.find((p: any) => cleanPrjPath.endsWith(`/${p.id}`) || cleanPrjPath.endsWith(`/${p.code}`) || cleanPrjPath.includes(`/${p.id}/`) || cleanPrjPath.includes(`/${p.code}/`));
     if (singleProj) {
       const prjProf = profProjects.find((pp: any) => pp.id === singleProj.id || pp.code === singleProj.code) || null;
       const prjAsgs = allAsg.filter((a: any) => matchesProject(a, singleProj)).map((a: any) => {
         const emp = emps.find((e: any) => matchesEmployee(a, e));
-        const empAllAsgs = allAsg.filter((x: any) => matchesEmployee(x, emp || a) && isAssignmentActiveInPeriod(x));
+        const empAllAsgs = allAsg.filter((x: any) => matchesEmployee(x, emp || a) && isAssignmentActiveInPeriod(x, reqPeriod));
         const eTotalAlloc = empAllAsgs.reduce(
           (acc: number, x: any) =>
             acc + Number(x.allocationPct != null ? x.allocationPct : (x.allocationBasis === 'DAYS' ? ((Number(x.allocatedDays) || 22) / 22) * 100 : 100)),
@@ -4796,6 +4994,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
           assignment: a,
           employee: emp,
           project: singleProj,
+          period: reqPeriod,
           servicePrices: allPrices,
           totalEmployeeAllocPct: eTotalAlloc,
           overheadPolicy,
@@ -5253,6 +5452,28 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     return makeList(rows);
   }
 
+  if (path.includes('/attendance')) {
+    const q = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
+    const eId = q.get('employeeId');
+    const st = q.get('status');
+    const month = q.get('month');
+    let list = getEntityList<any>('attendance_logs', []);
+    if (eId) list = list.filter((a) => a.employeeId === eId || a.employeeCode === eId);
+    if (st) list = list.filter((a) => a.status === st);
+    if (month) list = list.filter((a) => String(a.workDate || '').startsWith(month));
+    list.sort((a, b) => String(b.workDate || '').localeCompare(String(a.workDate || '')));
+    return {
+      data: list,
+      meta: { page: 1, pageSize: list.length || 50, total: list.length },
+      summary: {
+        presentCount: list.filter((a) => a.status === 'PRESENT' || a.status === 'REMOTE').length,
+        lateCount: list.filter((a) => a.status === 'LATE').length,
+        absentCount: list.filter((a) => a.status === 'ABSENT').length,
+        overtimeHoursTotal: list.reduce((s, a) => s + Number(a.overtimeHours || 0), 0),
+      },
+    };
+  }
+
   if (path.includes('/leaves')) {
     const q = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
     const eId = q.get('employeeId');
@@ -5300,6 +5521,16 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     const draftVarsCount = mvs.filter((m) => m.status === 'DRAFT').length;
     if (draftVarsCount > 0) {
       alerts.push({ id: 'al-mv-draft', severity: 'MEDIUM', kind: 'DRAFT_VARIABLES', title: `${draftVarsCount} متغير شهري مسودة غير معتمد`, detail: 'لن يدخل في مسيّر الرواتب والربحية قبل الاعتماد.', link: '/pay/variables' });
+    }
+    const assetsList = getEntityList<any>('assets', []);
+    for (const ast of assetsList.filter((a) => a.status !== 'DISPOSED')) {
+      if (ast.warrantyExpiryDate && ast.warrantyExpiryDate <= in60Days && ast.warrantyExpiryDate >= todayIso) {
+        alerts.push({ id: `al-war-${ast.id}`, severity: 'MEDIUM', kind: 'ASSET_WARRANTY', title: `قرب انتهاء ضمان الأصل: ${ast.name}`, detail: `ينتهي ضمان ${ast.assetNo} بتاريخ ${ast.warrantyExpiryDate}`, link: `/assets/list/${ast.id}` });
+      }
+      const dueMaint = (ast.maintenanceLogs || []).find((m: any) => m.nextDueDate && m.nextDueDate <= in60Days && m.nextDueDate >= todayIso);
+      if (dueMaint) {
+        alerts.push({ id: `al-mnt-${ast.id}`, severity: 'INFO', kind: 'ASSET_MAINTENANCE', title: `موعد صيانة مجدول للأصل: ${ast.name}`, detail: `الصيانة الدورية مستحقة بتاريخ ${dueMaint.nextDueDate}`, link: `/assets/list/${ast.id}` });
+      }
     }
     return {
       totalAlerts: alerts.length,
@@ -5362,6 +5593,11 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       employeeId: q.get('employeeId') || undefined,
       search: q.get('search') || undefined,
     });
+  }
+
+  if (path.includes('/treasury/reconciliation-items')) {
+    const q = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
+    return getBankReconciliationCandidates(q.get('bankAccountId') || undefined);
   }
 
   if (path.includes('/treasury/reconciliations')) {
@@ -5859,9 +6095,12 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
 
   if (path.includes('/assets')) {
     const cleanA = path.split('?')[0].replace(/\/$/, '');
+    const p = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
     const assets = getEntityList('assets', []).map((a: any) => ({
       ...a,
       exchangeRate: a.exchangeRate || '1.0000',
+      transferHistory: Array.isArray(a.transferHistory) ? a.transferHistory : [],
+      maintenanceLogs: Array.isArray(a.maintenanceLogs) ? a.maintenanceLogs : [],
     }));
     const singleAst: any = assets.find((a: any) => cleanA.endsWith(`/${a.id}`));
     if (singleAst) {
@@ -5878,7 +6117,22 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         schedule: sched,
       };
     }
-    return makeList(assets);
+    const qTerm = (p.get('q') || '').trim().toLowerCase();
+    const st = p.get('status') || '';
+    const ccId = p.get('costCenterId') || '';
+    const empId = p.get('employeeId') || '';
+    const catId = p.get('categoryId') || '';
+    const kind = p.get('assetKind') || '';
+    const filtered = assets.filter((a: any) => {
+      if (st && a.status !== st) return false;
+      if (ccId && a.costCenterId !== ccId) return false;
+      if (empId && a.custodianEmployeeId !== empId) return false;
+      if (catId && a.categoryId !== catId) return false;
+      if (kind && a.assetKind !== kind) return false;
+      if (qTerm && ![a.assetNo, a.name, a.serialNo, a.custodianName].some((f) => String(f || '').toLowerCase().includes(qTerm))) return false;
+      return true;
+    });
+    return makeList(filtered);
   }
 
   if (path.includes('/depreciation-runs')) {
@@ -5908,10 +6162,26 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
 
   if (path.includes('/custodies')) {
     const cleanC = path.split('?')[0].replace(/\/$/, '');
+    const p = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
     const custodies = getEntityList('custodies', []);
     const singleCst = custodies.find((c: any) => cleanC.endsWith(`/${c.id}`));
     if (singleCst) return singleCst;
-    return makeList(custodies);
+    const st = p.get('status') || '';
+    const cur = p.get('currency') || '';
+    const ccId = p.get('costCenterId') || '';
+    const empId = p.get('employeeId') || '';
+    const qTerm = (p.get('q') || '').trim().toLowerCase();
+    const filtered = custodies.filter((c: any) => {
+      if (st && c.status !== st) return false;
+      if (cur && c.source_currency !== cur && c.target_currency !== cur) return false;
+      if (ccId && c.cost_center_id !== ccId) return false;
+      if (empId && c.employee_id !== empId) return false;
+      if (qTerm && ![c.custody_no, c.title_ar, c.purpose, c.employeeNameAr, c.employeeCode].some((f) => String(f || '').toLowerCase().includes(qTerm))) {
+        return false;
+      }
+      return true;
+    });
+    return makeList(filtered);
   }
 
   // 17. Cost Engine, Profiles & Components (100% Dynamic from real data + Cost Profiles + FX + Asset Depr)

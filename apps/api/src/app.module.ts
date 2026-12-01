@@ -16,6 +16,7 @@ import { RevenueModule } from './modules/revenue/revenue.module';
 import { SalesModule } from './modules/sales/sales.module';
 import { TaxModule } from './modules/tax/tax.module';
 import { TreasuryModule } from './modules/treasury/treasury.module';
+import { RealtimeModule } from './modules/realtime/realtime.module';
 import { contextMiddleware } from './shared/http/context.middleware';
 
 @Controller('health')
@@ -34,6 +35,7 @@ class HealthController {
   imports: [
     ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 600 }]),
     DbModule,
+    RealtimeModule,
     IamModule,
     CoreModule,
     AccountingModule,

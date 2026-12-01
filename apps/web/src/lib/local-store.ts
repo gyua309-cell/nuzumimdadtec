@@ -4,6 +4,8 @@
  * in localStorage when operating on static hosting (GitHub Pages).
  */
 
+import { notifyRealtimeEntityWrite } from './realtime-sync';
+
 const STORAGE_PREFIX = 'idham_prod_';
 let _uidCounter = 1;
 
@@ -118,6 +120,7 @@ export function saveEntityItem<T extends { id?: string }>(entityKey: string, ite
     localStorage.setItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(list));
     window.dispatchEvent(new CustomEvent(`idham_${entityKey}_updated`, { detail: list }));
     window.dispatchEvent(new CustomEvent('idham_entity_mutation', { detail: { entityKey, item: result } }));
+    notifyRealtimeEntityWrite(entityKey, list);
   }
   return result;
 }
@@ -130,6 +133,7 @@ export function deleteEntityItem(entityKey: string, id: string): boolean {
       localStorage.setItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(next));
       window.dispatchEvent(new CustomEvent(`idham_${entityKey}_updated`, { detail: next }));
       window.dispatchEvent(new CustomEvent('idham_entity_mutation', { detail: { entityKey, deletedId: id } }));
+      notifyRealtimeEntityWrite(entityKey, next);
     }
     return true;
   }
@@ -239,6 +243,7 @@ export function resetSystemToZero() {
     localStorage.setItem('idham_company_data', company);
   }
   window.dispatchEvent(new CustomEvent('idham_all_purged'));
+  notifyRealtimeEntityWrite('__all_reset__', []);
 }
 
 /**
@@ -281,6 +286,7 @@ export function replaceEntityList<T = any>(entityKey: string, items: T[]): T[] {
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(`idham_${entityKey}_updated`, { detail: safeList }));
     window.dispatchEvent(new CustomEvent('idham_entity_mutation', { detail: { entityKey } }));
+    notifyRealtimeEntityWrite(entityKey, safeList);
   }
   return safeList;
 }
@@ -328,6 +334,7 @@ export function importAllErpData(jsonContent: string): { success: boolean; messa
     if (parsed.entities && typeof parsed.entities === 'object') {
       for (const [key, val] of Object.entries(parsed.entities)) {
         localStorage.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(val));
+        notifyRealtimeEntityWrite(key, val);
       }
     }
     window.dispatchEvent(new CustomEvent('idham_all_purged'));
