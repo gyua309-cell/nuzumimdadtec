@@ -460,6 +460,13 @@ export function InvoicesPage() {
                             <Badge color={inv.paymentStatus === 'PAID' ? 'green' : inv.paymentStatus === 'PARTIALLY_PAID' ? 'amber' : isOverdue ? 'red' : 'slate'}>
                               {inv.paymentStatus === 'PAID' ? 'محصلة بالكامل' : inv.paymentStatus === 'PARTIALLY_PAID' ? `محصل ${money(paid)}` : isOverdue ? 'متأخرة ⚠️' : 'غير محصلة'}
                             </Badge>
+                            {Number((inv as any).creditedAmount || 0) > 0 && (
+                              <div>
+                                <Badge color={(inv as any).creditStatus === 'FULL' ? 'slate' : 'amber'}>
+                                  {(inv as any).creditStatus === 'FULL' ? 'مُخفَّضة بالكامل' : 'مُخفَّضة جزئياً'} · إشعارات {money((inv as any).creditedAmount)}
+                                </Badge>
+                              </div>
+                            )}
                             {inv.dueDate && <div className="font-mono text-[10px] text-slate-400">استحقاق: {String(inv.dueDate).slice(0, 10)}</div>}
                           </div>
                         )}
@@ -913,6 +920,7 @@ function CreateInvoiceModal({
   const [clientId, setClientId] = useState('');
   const [projectId, setProjectId] = useState('');
   const [costCenterId, setCostCenterId] = useState('');
+  const [revenueAccountId, setRevenueAccountId] = useState('');
   const [periodId, setPeriodId] = useState('');
   const [invoiceType, setInvoiceType] = useState<'TAX_INVOICE' | 'SIMPLIFIED'>('TAX_INVOICE');
   const [issueDate, setIssueDate] = useState(new Date().toISOString().slice(0, 10));
@@ -964,6 +972,19 @@ function CreateInvoiceModal({
   const clientList = useMemo(
     () => (Array.isArray(clients.data) ? clients.data : (clients.data?.data ?? [])),
     [clients.data]
+  );
+  const revenueAccountsQ = useQuery({
+    queryKey: ['accounts', 'revenue-posting'],
+    enabled: open,
+    staleTime: 5 * 60 * 1000,
+    queryFn: () => api.get<any>('/accounts', { postingOnly: 'true' }),
+  });
+  const revenueAccountOptions = useMemo(
+    () =>
+      (Array.isArray(revenueAccountsQ.data) ? revenueAccountsQ.data : (revenueAccountsQ.data?.data ?? []))
+        .filter((a: any) => a.isPosting !== false && a.isActive !== false && /REVENUE|INCOME/i.test(String(a.accountClass || '')))
+        .map((a: any) => ({ value: a.id, label: `${a.code} — ${a.nameAr}` })),
+    [revenueAccountsQ.data]
   );
   const projectList = useMemo(
     () => (Array.isArray(projects.data) ? projects.data : (projects.data?.data ?? [])),
@@ -1066,27 +1087,32 @@ function CreateInvoiceModal({
     );
   };
 
-  // Live Calculations
+  // Live Calculations — rounded per line (same rule as the engine / ZATCA) so the preview equals the saved invoice
+  const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+  const lineCalc = lines.map((l) => {
+    const gross = r2((Number(l.units) || 0) * (Number(l.unitPrice) || 0));
+    const disc = r2(gross * ((Number(l.discountPct) || 0) / 100));
+    const net = r2(gross - disc);
+    const vat = r2(net * (Number(l.vatRate ?? 15) / 100));
+    return { disc, net, vat };
+  });
   const totalUnits = lines.reduce((acc, l) => acc + (Number(l.units) || 0), 0);
-  const subtotal = lines.reduce((acc, l) => {
-    const gross = (Number(l.units) || 0) * (Number(l.unitPrice) || 0);
-    const disc = gross * ((Number(l.discountPct) || 0) / 100);
-    return acc + (gross - disc);
-  }, 0);
-  const totalDiscount = lines.reduce((acc, l) => {
-    const gross = (Number(l.units) || 0) * (Number(l.unitPrice) || 0);
-    return acc + gross * ((Number(l.discountPct) || 0) / 100);
-  }, 0);
-  const vatAmount = lines.reduce((acc, l) => {
-    const gross = (Number(l.units) || 0) * (Number(l.unitPrice) || 0);
-    const net = gross * (1 - (Number(l.discountPct) || 0) / 100);
-    return acc + net * ((Number(l.vatRate) || 15) / 100);
-  }, 0);
-  const totalAmount = subtotal + vatAmount;
+  const subtotal = r2(lineCalc.reduce((acc, x) => acc + x.net, 0));
+  const totalDiscount = r2(lineCalc.reduce((acc, x) => acc + x.disc, 0));
+  const vatAmount = r2(lineCalc.reduce((acc, x) => acc + x.vat, 0));
+  const totalAmount = r2(subtotal + vatAmount);
 
-  const handleSubmit = async () => {
+  const selectedClient = clientList.find((c: any) => c.id === clientId);
+  const clientHasVat = Boolean(String(selectedClient?.taxNumber || selectedClient?.vatNumber || '').trim());
+  const missingBuyerVat = invoiceType === 'TAX_INVOICE' && Boolean(clientId) && !clientHasVat;
+
+  const handleSubmit = async (postNow: boolean) => {
     if (!clientId) {
       toast.error(new Error('يرجى اختيار العميل لإصدار الفاتورة'));
+      return;
+    }
+    if (missingBuyerVat) {
+      toast.error(new Error('العميل المختار بلا رقم ضريبي؛ أضف الرقم الضريبي في بطاقة العميل أو اختر "فاتورة ضريبية مبسطة (B2C)"'));
       return;
     }
     if (!periodId) {
@@ -1107,9 +1133,10 @@ function CreateInvoiceModal({
 
     setBusy(true);
     try {
-      await api.post('/invoices', {
+      const created: any = await api.post('/invoices', {
         invoiceType,
-        invoiceSubType: 'STANDARD',
+        invoiceSubType: invoiceType === 'SIMPLIFIED' ? 'SIMPLIFIED' : 'STANDARD',
+        status: postNow ? 'POSTED' : 'DRAFT',
         clientId,
         projectId: projectId || undefined,
         costCenterId: costCenterId || undefined,
@@ -1141,11 +1168,16 @@ function CreateInvoiceModal({
             unitPrice: l.unitPrice,
             discountPct: l.discountPct,
             vatRate: l.vatRate,
+            revenueAccountId: revenueAccountId || undefined,
           };
         }),
       });
 
-      toast.success('تم إنشاء الفاتورة الضريبية وتشفير بياناتها بنجاح');
+      toast.success(
+        postNow
+          ? `تم ترحيل الفاتورة ${created?.invoiceNo || ''} وتوليد قيدها المحاسبي`
+          : `تم حفظ الفاتورة ${created?.invoiceNo || ''} كمسودة — راجعها ثم اضغط "ترحيل" لتوليد القيد`,
+      );
       onSuccess();
       onClose();
     } catch (e) {
@@ -1162,7 +1194,7 @@ function CreateInvoiceModal({
       size="xl"
       dirty={Boolean(clientId || projectId || lines.length > 1 || lines[0]?.employeeId)}
       saving={busy}
-      onSaveShortcut={handleSubmit}
+      onSaveShortcut={() => handleSubmit(false)}
       title="إنشاء فاتورة ضريبية للخدمات البرمجية وتأجير الكفاءات (ZATCA Tax Invoice)"
       footer={
         <div className="flex flex-wrap items-center justify-between gap-3 w-full">
@@ -1179,12 +1211,23 @@ function CreateInvoiceModal({
             </button>
             <button
               type="button"
-              className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-2"
-              onClick={handleSubmit}
+              className="btn-secondary flex items-center gap-2"
+              onClick={() => handleSubmit(false)}
               disabled={busy}
+              title="يحفظ الفاتورة كمسودة دون أي قيد محاسبي، لتراجعها ثم ترحّلها"
             >
               <Save className="size-4" />
-              {busy ? 'جارٍ الحفظ وتوليد ZATCA...' : 'حفظ الفاتورة كمسودة معتمدة'}
+              حفظ كمسودة
+            </button>
+            <button
+              type="button"
+              className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-2"
+              onClick={() => handleSubmit(true)}
+              disabled={busy}
+              title="يحفظ الفاتورة ويرحّلها فوراً مع توليد القيد المحاسبي"
+            >
+              <Save className="size-4" />
+              {busy ? 'جارٍ الحفظ وتوليد ZATCA...' : 'حفظ وترحيل'}
             </button>
           </div>
         </div>
@@ -1302,6 +1345,23 @@ function CreateInvoiceModal({
               />
             </Field>
           </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+            <Field label="حساب الإيراد (يُطبّق على كل البنود)">
+              <SearchableSelect
+                options={revenueAccountOptions}
+                loading={revenueAccountsQ.isLoading}
+                value={revenueAccountId}
+                onChange={setRevenueAccountId}
+                placeholder="الافتراضي من إعدادات الحسابات (40101)"
+              />
+            </Field>
+            {missingBuyerVat && (
+              <div className="md:col-span-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200">
+                العميل المختار لا يملك رقماً ضريبياً. الفاتورة الضريبية القياسية (B2B) تتطلب الرقم الضريبي للمشتري؛ أضفه في بطاقة العميل أو اختر «فاتورة ضريبية مبسطة (B2C)».
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Section 2: Quick Tech Presets */}
@@ -1352,18 +1412,18 @@ function CreateInvoiceModal({
           </div>
 
           <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto shadow-xs">
-            <table className="table w-full text-xs">
+            <table className="table w-full min-w-[1500px] text-xs [&_td]:px-2 [&_th]:px-2">
               <thead className="bg-slate-100/80 dark:bg-slate-800">
                 <tr>
                   <th style={{ width: '22%' }}>المبرمج / المهندس التقني</th>
                   <th style={{ width: '18%' }}>المسار البرمجي</th>
-                  <th style={{ width: '20%' }}>الوصف الفني للمهمة</th>
+                  <th style={{ width: '20%', minWidth: 220 }}>الوصف الفني للمهمة</th>
                   <th style={{ width: '10%' }} className="text-center">أساس الاحتساب</th>
-                  <th style={{ width: '7%' }} className="text-center">الوقت/الكمية</th>
-                  <th style={{ width: '9%' }} className="text-end">سعر الوحدة</th>
-                  <th style={{ width: '5%' }} className="text-center">الخصم %</th>
-                  <th style={{ width: '4%' }} className="text-center">الضريبة</th>
-                  <th style={{ width: '10%' }} className="text-end">الإجمالي</th>
+                  <th style={{ width: '7%', minWidth: 90 }} className="text-center">الوقت/الكمية</th>
+                  <th style={{ width: '9%', minWidth: 110 }} className="text-end">سعر الوحدة</th>
+                  <th style={{ width: '5%', minWidth: 80 }} className="text-center">الخصم %</th>
+                  <th style={{ width: '4%', minWidth: 70 }} className="text-center">الضريبة</th>
+                  <th style={{ width: '10%', minWidth: 120 }} className="text-end">الإجمالي</th>
                   <th style={{ width: '3%' }}></th>
                 </tr>
               </thead>
@@ -1757,12 +1817,19 @@ export function InvoiceDetailPage() {
 
           {inv.status === 'POSTED' && !isCreditNote && (
             <>
-              <button
-                className="btn-secondary flex items-center gap-1.5 text-xs"
-                onClick={() => setCreditNoteOpen(true)}
-              >
-                <RotateCcw className="size-3.5" /> إصدار إشعار دائن (381)
-              </button>
+              {(inv as any).creditStatus !== 'FULL' ? (
+                <button
+                  className="btn-secondary flex items-center gap-1.5 text-xs"
+                  onClick={() => setCreditNoteOpen(true)}
+                >
+                  <RotateCcw className="size-3.5" /> إصدار إشعار دائن (381)
+                </button>
+              ) : (
+                <Badge color="slate">مُخفَّضة بالكامل بإشعارات دائنة</Badge>
+              )}
+              {(inv as any).creditStatus === 'PARTIAL' && (
+                <Badge color="amber">مُخفَّضة جزئياً · {money((inv as any).creditedAmount)}</Badge>
+              )}
               <button
                 className="btn-secondary flex items-center gap-1.5 text-xs"
                 onClick={() => setDebitNoteOpen(true)}
@@ -1875,6 +1942,7 @@ export function InvoiceDetailPage() {
             </h4>
             <Badge color={inv.paymentStatus === 'PAID' ? 'green' : 'amber'}>
               {inv.paymentStatus === 'PAID' ? 'مسددة بالكامل' : 'مسددة جزئياً'} — المحصّل: {money(inv.paidAmount)}
+              {Number((inv as any).creditedAmount || 0) > 0 ? ` (منها إشعارات دائنة ${money((inv as any).creditedAmount)})` : ''}
             </Badge>
           </div>
           <div className="overflow-x-auto">
@@ -1983,23 +2051,53 @@ function CreateCreditNoteModal({
   const [issueDate, setIssueDate] = useState(new Date().toISOString().slice(0, 10));
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<'FULL' | 'AMOUNT' | 'LINES'>('FULL');
+  const [amount, setAmount] = useState('');
+  const [lineQty, setLineQty] = useState<Record<string, string>>({});
+
+  const inv: any = invoice;
+  const invLines: any[] = Array.isArray(inv.lines) ? inv.lines : [];
+  const credited = Number(inv.creditedAmount || 0);
+  const remaining = Math.max(0, Math.round((Number(inv.totalAmount || 0) - credited) * 100) / 100);
 
   const handleCreate = async () => {
     if (!returnReason.trim()) {
       toast.error(new Error('يرجى تحديد سبب الإشعار الدائن / الإرجاع'));
       return;
     }
+    const payload: Record<string, any> = {
+      originalInvoiceId: invoice.id,
+      returnReason,
+      issueDate,
+      notes: notes || undefined,
+    };
+    if (mode === 'AMOUNT') {
+      const a = Number(amount);
+      if (!(a > 0)) {
+        toast.error(new Error('أدخل مبلغاً أكبر من صفر للإشعار الدائن'));
+        return;
+      }
+      if (a > remaining + 0.01) {
+        toast.error(new Error(`المبلغ يتجاوز المتبقي القابل للتخفيض (${money(remaining)})`));
+        return;
+      }
+      payload.amount = a;
+    } else if (mode === 'LINES') {
+      const picked = invLines
+        .map((l, idx) => ({ lineId: l.id, lineNo: l.lineNo ?? idx + 1, quantity: Number(lineQty[l.id || String(idx)] || 0) }))
+        .filter((x) => x.quantity > 0);
+      if (picked.length === 0) {
+        toast.error(new Error('حدد كمية مرتجعة لبند واحد على الأقل'));
+        return;
+      }
+      payload.lines = picked;
+    }
 
     setBusy(true);
     try {
-      const res: any = await api.post('/credit-notes', {
-        originalInvoiceId: invoice.id,
-        returnReason,
-        issueDate,
-        notes: notes || undefined,
-      });
+      const res: any = await api.post('/credit-notes', payload);
 
-      toast.success(`تم إنشاء الإشعار الدائن برقم ${res.invoiceNo} بنجاح`);
+      toast.success(`تم إنشاء الإشعار الدائن برقم ${res.invoiceNo} بقيمة ${money(res.totalAmount)} ${res.currencyCode || ''}`);
       onSuccess();
       onClose();
     } catch (e) {
@@ -2014,7 +2112,7 @@ function CreateCreditNoteModal({
       open={open}
       onClose={onClose}
       size="lg"
-      dirty={Boolean(notes || returnReason !== 'إرجاع خدمات أو تعديل ساعات العمل')}
+      dirty={Boolean(notes || amount || returnReason !== 'إرجاع خدمات أو تعديل ساعات العمل')}
       saving={busy}
       onSaveShortcut={handleCreate}
       title={`إصدار إشعار دائن (مردود مبيعات) للفاتورة ${invoice.invoiceNo}`}
@@ -2023,7 +2121,7 @@ function CreateCreditNoteModal({
           <button type="button" className="btn-secondary" onClick={onClose} disabled={busy}>
             إلغاء
           </button>
-          <button type="button" className="btn-primary bg-purple-600 hover:bg-purple-700 text-white" onClick={handleCreate} disabled={busy}>
+          <button type="button" className="btn-primary bg-purple-600 hover:bg-purple-700 text-white" onClick={handleCreate} disabled={busy || remaining <= 0}>
             {busy ? 'جارٍ الإصدار...' : 'إصدار الإشعار الدائن'}
           </button>
         </>
@@ -2033,9 +2131,71 @@ function CreateCreditNoteModal({
         <div className="rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 p-3.5 text-xs text-purple-900 dark:text-purple-200 space-y-1">
           <p className="font-semibold">إشعار دائن ضريبي معتمد (Credit Note - ZATCA):</p>
           <p>
-            سيتم إنشاء إشعار دائن ضريبي مرتبط برقم الفاتورة الأصلية ومبلغها ({money(invoice.totalAmount)} {invoice.currencyCode})، وتوليد شفرة ZATCA وعكس قيد الإيرادات والضريبة في الحسابات العامة.
+            إجمالي الفاتورة {money(invoice.totalAmount)} {invoice.currencyCode}
+            {credited > 0 ? ` — سبق تخفيضها بـ ${money(credited)}` : ''} — <strong>المتبقي القابل للتخفيض: {money(remaining)}</strong>.
+            لا يمكن أن يتجاوز مجموع الإشعارات الدائنة قيمة الفاتورة الأصلية.
           </p>
         </div>
+
+        <div className="flex flex-wrap gap-2">
+          {([
+            ['FULL', 'مرتجع كامل المتبقي'],
+            ['AMOUNT', 'تخفيض بمبلغ (شامل الضريبة)'],
+            ...(invLines.length > 0 ? [['LINES', 'مرتجع بنود وكميات']] : []),
+          ] as Array<[typeof mode, string]>).map(([m, label]) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => setMode(m)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
+                mode === m ? 'bg-purple-600 text-white border-purple-600' : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {mode === 'AMOUNT' && (
+          <Field label={`مبلغ الإشعار الدائن شامل الضريبة (حتى ${money(remaining)})`} required>
+            <input type="number" step="any" dir="ltr" className="input w-full font-mono font-bold" value={amount} onChange={(e) => setAmount(e.target.value)} />
+          </Field>
+        )}
+
+        {mode === 'LINES' && (
+          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-700">
+            <table className="table text-xs">
+              <thead>
+                <tr><th>#</th><th>البند</th><th>الكمية المفوترة</th><th>سعر الوحدة</th><th>كمية المرتجع</th></tr>
+              </thead>
+              <tbody>
+                {invLines.map((l, idx) => {
+                  const key = l.id || String(idx);
+                  return (
+                    <tr key={key}>
+                      <td className="num">{l.lineNo ?? idx + 1}</td>
+                      <td>{l.description}</td>
+                      <td className="num">{l.quantity}</td>
+                      <td className="num">{money(l.unitPrice)}</td>
+                      <td>
+                        <input
+                          type="number"
+                          step="any"
+                          min={0}
+                          max={Number(l.quantity)}
+                          dir="ltr"
+                          className="input w-24 font-mono"
+                          value={lineQty[key] ?? ''}
+                          onChange={(e) => setLineQty((prev) => ({ ...prev, [key]: e.target.value }))}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
 
         <FormSection title="بيانات الإشعار الدائن" columns={2}>
           <Field label="سبب الإرجاع / التعديل (إلزامي للزكاة)" required>

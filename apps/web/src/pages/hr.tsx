@@ -57,10 +57,159 @@ import {
   Modal,
   PageHeader,
   Pager,
+  ReasonDialog,
   Spinner,
   Stat,
   useToast,
 } from '../components/ui';
+
+/**
+ * Employee deletion flow. An employee with posted journal entries cannot simply be deleted (that would
+ * erase part of the general ledger): the dialog offers archiving (termination) instead, and a documented
+ * hard purge only when every related entry sits in an OPEN period.
+ */
+function EmployeeDeleteDialog({
+  target,
+  onClose,
+  onDone,
+}: {
+  target: { id: string; name: string } | null;
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const toast = useToast();
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [purgeMode, setPurgeMode] = useState(false);
+  useEffect(() => {
+    setPurgeMode(false);
+  }, [target?.id]);
+  const check = useQuery({
+    queryKey: ['employee-deletion-check', target?.id],
+    enabled: !!target,
+    queryFn: () => api.get<any>(`/employees/${target!.id}/deletion-check`),
+  });
+  if (!target) return null;
+  const c = check.data;
+
+  const finish = (msg: string) => {
+    toast.success(msg);
+    qc.invalidateQueries();
+    onDone();
+  };
+
+  if (check.isLoading || !c) {
+    return (
+      <Modal open onClose={onClose} title="فحص إمكانية حذف الموظف" size="sm">
+        <div className="p-6 text-center"><Loading /></div>
+      </Modal>
+    );
+  }
+
+  if (c.postedEntries === 0) {
+    return (
+      <ConfirmDialog
+        open
+        title="حذف ملف موظف"
+        message={`هل أنت متأكد من حذف سجل الموظف ${target.name}؟ سيتم حذف بياناته وتخصيصاته غير المرحّلة.`}
+        busy={busy}
+        onClose={onClose}
+        onConfirm={async () => {
+          setBusy(true);
+          try {
+            await api.del(`/employees/${target.id}`);
+            finish('تم حذف الموظف بنجاح');
+          } catch (err) {
+            toast.error(err);
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+    );
+  }
+
+  if (purgeMode) {
+    return (
+      <ReasonDialog
+        open
+        danger
+        title={`حذف نهائي للموظف ${target.name} مع قيوده المرحّلة`}
+        confirmText="حذف نهائي وتوثيق السبب"
+        onClose={() => setPurgeMode(false)}
+        extra={
+          <p className="mb-3 text-xs text-rose-700">
+            سيُمحى {c.postedEntries} قيد مرحّل ({c.entryNos.join('، ')}) إجماليه {money(c.totalDebitBase)} نهائياً من الأستاذ العام ويُسجَّل في سجل التدقيق. هذا الخيار مخصص لبيانات تجريبية فقط.
+          </p>
+        }
+        onConfirm={async (reason) => {
+          try {
+            await api.del(`/employees/${target.id}?purge=1&reason=${encodeURIComponent(reason)}`);
+            finish('تم الحذف النهائي وتوثيقه في سجل التدقيق');
+          } catch (err) {
+            toast.error(err);
+          }
+        }}
+      />
+    );
+  }
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="لا يمكن حذف موظف له قيود مرحّلة"
+      size="md"
+      footer={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <button type="button" className="btn-secondary text-xs" onClick={onClose} disabled={busy}>إلغاء</button>
+          {c.canPurge && (
+            <button type="button" className="btn-secondary text-xs text-rose-600" onClick={() => setPurgeMode(true)} disabled={busy}>
+              حذف نهائي (بيانات تجريبية)
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-primary text-xs"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await api.post(`/employees/${target.id}/status`, {
+                  newStatus: 'TERMINATED',
+                  effectiveDate: today(),
+                  reason: 'إنهاء خدمة وأرشفة الملف بدلاً من الحذف لوجود قيود مرحّلة',
+                });
+                finish('تم إنهاء خدمة الموظف وأرشفة ملفه مع بقاء قيوده وسجل التدقيق');
+              } catch (err) {
+                toast.error(err);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            إنهاء الخدمة وأرشفة الملف (موصى به)
+          </button>
+        </div>
+      }
+    >
+      <div className="space-y-3 text-sm leading-relaxed">
+        <p>
+          الموظف <strong>{target.name}</strong> مرتبط بـ <strong>{c.postedEntries}</strong> قيد محاسبي مرحّل
+          {c.entryNos.length > 0 ? ` (${c.entryNos.join('، ')})` : ''}، بإجمالي مدين <strong className="font-mono">{money(c.totalDebitBase)}</strong>.
+        </p>
+        <p className="text-slate-600">
+          حذفه يمحو جزءاً من الأستاذ العام وكشوف الرواتب. الإجراء المحاسبي الصحيح هو <strong>إنهاء الخدمة وأرشفة الملف</strong> فيبقى كل شيء قابلاً للتدقيق.
+        </p>
+        {!c.canPurge && (
+          <p className="rounded-lg border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
+            {c.closedPeriodEntries} من هذه القيود في فترات مالية مقفلة، لذلك الحذف النهائي غير متاح.
+          </p>
+        )}
+      </div>
+    </Modal>
+  );
+}
 
 // ------------------------------------------------------------------ positions
 export const PositionsPage = () => (
@@ -146,7 +295,6 @@ export function EmployeesPage() {
   const [importingOpen, setImportingOpen] = useState(false);
   const [assignModalEmp, setAssignModalEmp] = useState<any | null>(null);
   const [delEmpTarget, setDelEmpTarget] = useState<any | null>(null);
-  const [delEmpBusy, setDelEmpBusy] = useState(false);
   const [form, setForm] = useState<Record<string, any>>({
     employmentType: 'FULL_TIME',
     isBillableResource: true,
@@ -661,30 +809,10 @@ export function EmployeesPage() {
         </div>
       </Drawer>
 
-      <ConfirmDialog
-        open={!!delEmpTarget}
-        title="حذف ملف موظف"
-        message={
-          delEmpTarget
-            ? `هل أنت متأكد من حذف سجل الموظف ${delEmpTarget.fullNameAr || delEmpTarget.code}؟ سيتم حذف بياناته وتخصيصاته غير المرحّلة.`
-            : ''
-        }
-        busy={delEmpBusy}
+      <EmployeeDeleteDialog
+        target={delEmpTarget ? { id: delEmpTarget.id, name: delEmpTarget.fullNameAr || delEmpTarget.code } : null}
         onClose={() => setDelEmpTarget(null)}
-        onConfirm={async () => {
-          if (!delEmpTarget) return;
-          setDelEmpBusy(true);
-          try {
-            await api.del(`/employees/${delEmpTarget.id}`);
-            toast.success('تم حذف الموظف بنجاح');
-            setDelEmpTarget(null);
-            qc.invalidateQueries();
-          } catch (err) {
-            toast.error(err);
-          } finally {
-            setDelEmpBusy(false);
-          }
-        }}
+        onDone={() => setDelEmpTarget(null)}
       />
 
       {/* Direct Assignment Modal from Table */}
@@ -1499,22 +1627,12 @@ export function EmployeeDetailPage() {
           act.mutate(() => api.del(`/employees/${id}/${v.kind}/${v.vid}`));
         }}
       />
-      <ConfirmDialog
-        open={delEmpOpen}
-        title="حذف ملف الموظف نهائياً"
-        message={`هل أنت متأكد من حذف سجل الموظف ${empTitle}؟ سيتم حذف بياناته وإلغاء ارتباطاته بالمشاريع بشكل نهائي.`}
-        busy={act.isPending}
+      <EmployeeDeleteDialog
+        target={delEmpOpen ? { id: String(id), name: String(empTitle) } : null}
         onClose={() => setDelEmpOpen(false)}
-        onConfirm={async () => {
-          try {
-            await api.del(`/employees/${id}`);
-            toast.success('تم حذف الموظف بنجاح');
-            qc.invalidateQueries();
-            setDelEmpOpen(false);
-            nav('/hr/employees');
-          } catch (err) {
-            toast.error(err);
-          }
+        onDone={() => {
+          setDelEmpOpen(false);
+          nav('/hr/employees');
         }}
       />
     </div>

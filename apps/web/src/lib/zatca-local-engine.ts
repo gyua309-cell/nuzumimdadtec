@@ -6,7 +6,7 @@
  *
  * Security rule: Never stores real production private keys or CSID secrets in localStorage.
  */
-import { getEntityList, saveEntityItem, uid } from './local-store';
+import { getEntityList, nextDocNo, saveEntityItem, uid } from './local-store';
 import { getStoredCompany } from './storage-company';
 import { createAutoPostedJournalEntry, recordAudit, sha256Hex } from './fallback-engine';
 import { attachZatcaArtifacts, buildZatcaUblXml, decodeZatcaTlv, postSalesInvoice } from './cycle-engine';
@@ -768,17 +768,18 @@ export function createSalesDebitNoteLocal(body: any): any {
   const lines = Array.isArray(body.lines) && body.lines.length > 0 ? body.lines : [];
   if (lines.length === 0) throw new Error('يجب إدخال بند واحد على الأقل للإشعار المدين');
 
+  const r2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
   let subtotal = 0;
   let vatAmount = 0;
   const processedLines = lines.map((l: any, idx: number) => {
     const qty = Number(l.quantity || 1);
     const price = Number(l.unitPrice || 0);
     const discPct = Number(l.discountPct || 0);
-    const lineSub = qty * price * (1 - discPct / 100);
+    const lineSub = r2(r2(qty * price) * (1 - discPct / 100));
     const rate = Number(l.vatRate ?? 15);
-    const lineVat = lineSub * (rate / 100);
-    subtotal += lineSub;
-    vatAmount += lineVat;
+    const lineVat = r2(lineSub * (rate / 100));
+    subtotal = r2(subtotal + lineSub);
+    vatAmount = r2(vatAmount + lineVat);
     return {
       id: uid('invl'),
       lineNo: idx + 1,
@@ -789,12 +790,13 @@ export function createSalesDebitNoteLocal(body: any): any {
       subtotal: lineSub.toFixed(2),
       vatRate: rate.toFixed(2),
       vatAmount: lineVat.toFixed(2),
-      total: (lineSub + lineVat).toFixed(2),
+      total: r2(lineSub + lineVat).toFixed(2),
       vatCategory: l.vatCategory || 'S',
     };
   });
-  const totalAmount = subtotal + vatAmount;
-  const dbnNo = `DBN-${new Date().getFullYear()}-${String(invs.filter((x) => x.invoiceType === 'DEBIT_NOTE').length + 1).padStart(4, '0')}`;
+  const totalAmount = r2(subtotal + vatAmount);
+  const dbnYear = String(new Date().getFullYear());
+  const dbnNo = nextDocNo(`DBN-S:${dbnYear}`, `DBN-${dbnYear}-`, invs.filter((x) => x.invoiceType === 'DEBIT_NOTE').map((x) => x.invoiceNo));
   const dbn: any = attachZatcaArtifacts({
     id: uid('inv'),
     invoiceNo: dbnNo,

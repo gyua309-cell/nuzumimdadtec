@@ -1028,12 +1028,15 @@ function CreatePurchaseInvoiceModal({ open, onClose, onSuccess }: { open: boolea
     setLines((prev) => prev.map((l, i) => (i === idx ? { ...l, ...patch } : l)));
   };
 
-  const subtotal = lines.reduce((acc, l) => acc + (Number(l.quantity) * Number(l.unitPrice) - Number(l.discountAmount || 0)), 0);
-  const vatAmount = lines.reduce((acc, l) => {
-    const net = Number(l.quantity) * Number(l.unitPrice) - Number(l.discountAmount || 0);
-    return acc + net * (Number(l.vatRate || 15) / 100);
-  }, 0);
-  const totalAmount = subtotal + vatAmount;
+  // Rounded per line (same rule as the engine) so the preview equals the saved bill
+  const pr2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+  const purchaseCalc = lines.map((l) => {
+    const net = Math.max(0, pr2(pr2(Number(l.quantity) * Number(l.unitPrice)) - pr2(Number(l.discountAmount || 0))));
+    return { net, vat: pr2(net * (Number(l.vatRate ?? 15) / 100)) };
+  });
+  const subtotal = pr2(purchaseCalc.reduce((acc, x) => acc + x.net, 0));
+  const vatAmount = pr2(purchaseCalc.reduce((acc, x) => acc + x.vat, 0));
+  const totalAmount = pr2(subtotal + vatAmount);
 
   const handleSubmit = async () => {
     if (!vendorId) {
@@ -1204,16 +1207,16 @@ function CreatePurchaseInvoiceModal({ open, onClose, onSuccess }: { open: boolea
           </div>
 
           <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto shadow-xs">
-            <table className="table w-full text-xs">
+            <table className="table w-full min-w-[1250px] text-xs [&_td]:px-2 [&_th]:px-2">
               <thead className="bg-slate-100/80 dark:bg-slate-800">
                 <tr>
                   <th style={{ width: '22%' }}>نوع البند</th>
-                  <th style={{ width: '30%' }}>الوصف والبيان</th>
+                  <th style={{ width: '30%', minWidth: 240 }}>الوصف والبيان</th>
                   <th style={{ width: '20%' }}>حساب المصروف المدين</th>
-                  <th style={{ width: '8%' }} className="text-center">الكمية</th>
-                  <th style={{ width: '10%' }} className="text-end">السعر</th>
-                  <th style={{ width: '6%' }} className="text-center">الضريبة</th>
-                  <th style={{ width: '12%' }} className="text-end">الإجمالي</th>
+                  <th style={{ width: '8%', minWidth: 90 }} className="text-center">الكمية</th>
+                  <th style={{ width: '10%', minWidth: 110 }} className="text-end">السعر</th>
+                  <th style={{ width: '6%', minWidth: 80 }} className="text-center">الضريبة</th>
+                  <th style={{ width: '12%', minWidth: 120 }} className="text-end">الإجمالي</th>
                   <th style={{ width: '4%' }}></th>
                 </tr>
               </thead>

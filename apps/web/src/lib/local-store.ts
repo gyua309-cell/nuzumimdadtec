@@ -13,6 +13,39 @@ export function uid(prefix = 'id'): string {
   return `${prefix}-${Date.now()}-${(_uidCounter++).toString(36)}`;
 }
 
+const DOC_COUNTERS_KEY = 'idham_doc_counters_v1';
+
+/**
+ * Monotonic, gap-safe document numbering (ZATCA requires unique, non-reused invoice numbers).
+ * The next number is max(last issued number stored for this series, highest number found in the
+ * existing records of the same prefix) + 1, so deleting a draft or purging a record never lets a
+ * number be issued twice.
+ */
+export function nextDocNo(counterKey: string, prefix: string, existingNos: Array<string | null | undefined> = [], pad = 4): string {
+  let counters: Record<string, number> = {};
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(DOC_COUNTERS_KEY) : null;
+    counters = raw ? JSON.parse(raw) : {};
+  } catch {
+    counters = {};
+  }
+  let max = Number(counters[counterKey] || 0);
+  for (const n of existingNos) {
+    const s = String(n || '');
+    if (!s.startsWith(prefix)) continue;
+    const m = s.slice(prefix.length).match(/^(\d+)$/);
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  const next = max + 1;
+  counters[counterKey] = next;
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(DOC_COUNTERS_KEY, JSON.stringify(counters));
+  } catch {
+    // storage full: numbering still safe for this call because it derives from existing records
+  }
+  return `${prefix}${String(next).padStart(pad, '0')}`;
+}
+
 export const defaultFiscalPeriodsList = [
   { id: 'fp-2026-01', name: 'يناير 2026', startDate: '2026-01-01', endDate: '2026-01-31', status: 'CLOSED', isAdjustmentPeriod: false },
   { id: 'fp-2026-02', name: 'فبراير 2026', startDate: '2026-02-01', endDate: '2026-02-28', status: 'CLOSED', isAdjustmentPeriod: false },
@@ -238,6 +271,7 @@ export function resetSystemToZero() {
   for (const k of toDelete) {
     localStorage.removeItem(k);
   }
+  localStorage.removeItem(DOC_COUNTERS_KEY);
   purgeAllMockData();
   if (company) {
     localStorage.setItem('idham_company_data', company);

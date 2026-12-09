@@ -4,7 +4,7 @@
  * and seamless linking to Employee as Primary Cost Center (الموظف = مركز التكلفة).
  */
 
-import { deleteEntityItem, getEntityList, replaceEntityList, runLocalAtomicTx, saveEntityItem, uid } from './local-store';
+import { deleteEntityItem, getEntityList, nextDocNo, replaceEntityList, runLocalAtomicTx, saveEntityItem, uid } from './local-store';
 import {
   assertPeriodOpen,
   convertToBase,
@@ -367,8 +367,8 @@ export function createTreasuryVoucher(body: any): any {
   const cur = String(body?.currencyCode || bankAcc.currencyCode || getBaseCurrencyCode()).toUpperCase();
   const fxInfo = convertToBase(amt, cur, voucherDate);
   const existing = getEntityList<any>('treasury_vouchers', []);
-  const sameTypeCount = existing.filter((x) => x.voucherType === voucherType).length + 1;
-  const voucherNo = `${voucherType === 'RECEIPT' ? 'RV' : 'PV'}-${voucherDate.slice(0, 4)}-${String(sameTypeCount).padStart(4, '0')}`;
+  const vPrefix = `${voucherType === 'RECEIPT' ? 'RV' : 'PV'}-${voucherDate.slice(0, 4)}-`;
+  const voucherNo = nextDocNo(`VCH:${vPrefix}`, vPrefix, existing.map((x) => x.voucherNo));
 
   const beneficiaryName =
     body?.beneficiaryName ||
@@ -789,7 +789,7 @@ function createChequeInternal(body: any, postInitialJe: boolean): any {
   const cur = String(body?.currencyCode || bank?.currencyCode || getBaseCurrencyCode()).toUpperCase();
   const fxInfo = convertToBase(amt, cur, issueDate);
   const existing = getEntityList<any>('cheques', []);
-  const chequeNo = body?.chequeNo || `CHQ-${issueDate.slice(0, 4)}-${String(existing.length + 1).padStart(4, '0')}`;
+  const chequeNo = body?.chequeNo || nextDocNo(`CHQ:${issueDate.slice(0, 4)}`, `CHQ-${issueDate.slice(0, 4)}-`, existing.map((c) => c.chequeNo));
   const id = uid('chq');
 
   let initialJournalEntryId: string | null = null;

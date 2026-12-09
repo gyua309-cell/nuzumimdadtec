@@ -1,5 +1,5 @@
 import { getStoredCompany } from './storage-company';
-import { defaultFiscalPeriodsList, getEntityList, saveEntityItem, uid } from './local-store';
+import { defaultFiscalPeriodsList, getEntityList, nextDocNo, saveEntityItem, uid } from './local-store';
 import {
   buildEnrichedAccountsTree,
   computeDynamicAccountStatement,
@@ -879,10 +879,10 @@ export function createAutoPostedJournalEntry(opts: {
     );
     if (activeSame) return activeSame;
   }
-  const seq = existing.filter((x) => x.status === 'POSTED').length + 1;
   const entryDate = (opts.entryDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const p = resolvePeriodByIdOrDate(opts.fiscalPeriodId, entryDate);
   const year = (p?.startDate || entryDate).slice(0, 4);
+  const entryNo = nextDocNo(`JE:${year}`, `JE-${year}-`, existing.map((x) => x.entryNo));
   const resolveDims = createLineDimResolver();
 
   const builtLines = opts.lines
@@ -924,7 +924,7 @@ export function createAutoPostedJournalEntry(opts: {
 
   const je = {
     id: uid('je'),
-    entryNo: `JE-${year}-${String(seq).padStart(4, '0')}`,
+    entryNo,
     entryDate,
     periodId: p?.id || 'fp-2026-11',
     periodName: p?.name || 'نوفمبر 2026',
@@ -970,8 +970,8 @@ export function createReversalJournalEntry(
   const revDate = (reversalDate || orig.entryDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
   assertPeriodOpen(revDate, 'إنشاء قيد عكسي');
 
-  const seq = jes.filter((x) => x.status === 'POSTED').length + 1;
   const p = resolvePeriodByIdOrDate(null, revDate);
+  const revEntryNo = nextDocNo('JEREV', 'JE-REV-', jes.map((x) => x.entryNo));
   const now = new Date().toISOString();
   const revId = uid('je-rev');
   const revLines = orig.lines.map((l: any, i: number) => ({
@@ -986,7 +986,7 @@ export function createReversalJournalEntry(
 
   const revEntry = {
     id: revId,
-    entryNo: `JE-REV-${String(seq).padStart(4, '0')}`,
+    entryNo: revEntryNo,
     entryDate: revDate,
     periodId: p?.id || orig.periodId,
     periodName: p?.name || orig.periodName,

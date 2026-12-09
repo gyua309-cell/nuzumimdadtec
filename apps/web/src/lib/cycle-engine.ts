@@ -1,5 +1,5 @@
 import { getStoredCompany } from './storage-company';
-import { deleteEntityItem, getEntityList, runLocalAtomicTx, saveEntityItem, uid } from './local-store';
+import { deleteEntityItem, getEntityList, nextDocNo, runLocalAtomicTx, saveEntityItem, uid } from './local-store';
 import {
   assertPeriodOpen,
   computeAssignmentEconomics,
@@ -375,6 +375,9 @@ function enrichInvoiceLines(rawLines: any[]): {
   vatAmount: number;
   totalAmount: number;
 } {
+  // ZATCA (BR-CO-14 / BR-CO-15): every amount is rounded at LINE level to 2 decimals and the
+  // document totals are the exact sum of the rounded lines, so the printed lines always add up.
+  const accounts = getNormalizedAccounts();
   let subtotal = 0;
   let discountAmount = 0;
   let vatAmount = 0;
@@ -382,15 +385,28 @@ function enrichInvoiceLines(rawLines: any[]): {
     const qty = Number(l.quantity ?? l.units ?? 1);
     const price = Number(l.unitPrice ?? 0);
     const dPct = Number(l.discountPct ?? 0);
-    const gross = qty * price;
-    const disc = gross * (dPct / 100);
-    const net = gross - disc;
+    const gross = round2(qty * price);
+    const disc = round2(gross * (dPct / 100));
+    const net = round2(gross - disc);
     const vatR = Number(l.vatRate ?? 15);
-    const vat = net * (vatR / 100);
-    const tot = net + vat;
-    subtotal += net;
-    discountAmount += disc;
-    vatAmount += vat;
+    const vat = round2(net * (vatR / 100));
+    const tot = round2(net + vat);
+    subtotal = round2(subtotal + net);
+    discountAmount = round2(discountAmount + disc);
+    vatAmount = round2(vatAmount + vat);
+
+    let revenueAccountId: string | null = null;
+    let revenueAccountCode: string | null = null;
+    if (l.revenueAccountId) {
+      const acc = accounts.find((a) => a.id === l.revenueAccountId || a.code === l.revenueAccountId);
+      if (!acc || !acc.isPosting || acc.isActive === false || !/REVENUE|INCOME/i.test(String(acc.accountClass || ''))) {
+        throw new Error(`حساب الإيراد المحدد في البند رقم ${idx + 1} غير صالح (يجب أن يكون حساب إيراد تفصيلياً نشطاً)`);
+      }
+      revenueAccountId = acc.id;
+      revenueAccountCode = acc.code;
+    } else if (l.revenueAccountCode) {
+      revenueAccountCode = String(l.revenueAccountCode);
+    }
     return {
       id: l.id || `line-${idx + 1}`,
       lineNo: idx + 1,
@@ -398,20 +414,29 @@ function enrichInvoiceLines(rawLines: any[]): {
       quantity: qty,
       unitPrice: price,
       discountPct: dPct,
+      discountAmount: disc.toFixed(2),
       subtotal: net.toFixed(2),
       vatRate: vatR,
       vatAmount: vat.toFixed(2),
       total: tot.toFixed(2),
       employeeId: l.employeeId || null,
+      revenueAccountId,
+      revenueAccountCode,
     };
   });
   return {
     lines,
-    subtotal: round2(subtotal),
-    discountAmount: round2(discountAmount),
-    vatAmount: round2(vatAmount),
+    subtotal,
+    discountAmount,
+    vatAmount,
     totalAmount: round2(subtotal + vatAmount),
   };
+}
+
+/** Default revenue account used for invoice lines that do not pick a specific revenue account. */
+export function getAccountingDefaults(): { revenueCode: string } {
+  const saved = getEntityList<any>('accounting_settings', []).find((x) => x.id === 'default') || {};
+  return { revenueCode: String(saved.revenueCode || '40101') };
 }
 
 function buildInvoiceJournal(inv: any, isCredit = false): any {
@@ -431,15 +456,38 @@ function buildInvoiceJournal(inv: any, isCredit = false): any {
   const singleEmpId = Array.isArray(inv.lines) && inv.lines.length === 1 ? inv.lines[0]?.employeeId || undefined : undefined;
   const dim = { projectId: inv.projectId || undefined, clientId: cliId, costCenterId: ccId, branchId: brId, employeeId: singleEmpId };
 
+  // Revenue is posted per line revenue account (grouped); lines without one use the default revenue account.
+  const defaultRev = getAccountingDefaults().revenueCode;
+  const groups = new Map<string, number>();
+  for (const l of Array.isArray(inv.lines) ? inv.lines : []) {
+    const code = l.revenueAccountCode || defaultRev;
+    groups.set(code, round2((groups.get(code) || 0) + Number(l.subtotal || 0)));
+  }
+  const groupSum = round2(Array.from(groups.values()).reduce((s, x) => s + x, 0));
+  const diff = round2(sub - groupSum);
+  if (groups.size === 0) {
+    groups.set(defaultRev, sub);
+  } else if (Math.abs(diff) >= 0.005) {
+    const firstKey = groups.keys().next().value as string;
+    groups.set(firstKey, round2((groups.get(firstKey) || 0) + diff));
+  }
+  const revenueLines = Array.from(groups.entries())
+    .filter(([, amt]) => amt > 0)
+    .map(([code, amt]) =>
+      isCredit
+        ? { accountCode: code, debit: amt, credit: 0, ...dim, currencyCode: cur, description: `مردود / إشعار دائن إيرادات — ${inv.invoiceNo}` }
+        : { accountCode: code, debit: 0, credit: amt, ...dim, currencyCode: cur, description: `إيراد خدمات ومشاريع — ${inv.invoiceNo}` },
+    );
+
   const lines = isCredit
     ? [
-        { accountCode: '40101', debit: sub, credit: 0, ...dim, currencyCode: cur, description: `مردود / إشعار دائن إيرادات — ${inv.invoiceNo}` },
+        ...revenueLines,
         ...(vat > 0 ? [{ accountCode: '20201', debit: vat, credit: 0, ...dim, currencyCode: cur, description: `عكس ضريبة مخرجات 15% — ${inv.invoiceNo}` }] : []),
         { accountCode: '10301', debit: 0, credit: total, ...dim, currencyCode: cur, description: `تخفيض ذمم العميل (${inv.clientName}) — ${inv.invoiceNo}` },
       ]
     : [
         { accountCode: '10301', debit: total, credit: 0, ...dim, currencyCode: cur, description: `استحقاق ذمم عميل (${inv.clientName}) — ${inv.invoiceNo}` },
-        { accountCode: '40101', debit: 0, credit: sub, ...dim, currencyCode: cur, description: `إيراد خدمات ومشاريع — ${inv.invoiceNo}` },
+        ...revenueLines,
         ...(vat > 0 ? [{ accountCode: '20201', debit: 0, credit: vat, ...dim, currencyCode: cur, description: `ضريبة القيمة المضافة ZATCA — ${inv.invoiceNo}` }] : []),
       ];
 
@@ -457,14 +505,37 @@ function buildInvoiceJournal(inv: any, isCredit = false): any {
   });
 }
 
+/** Header VAT rate: the common line rate, or the effective rate when lines mix rates (0% / exempt / 15%). */
+function deriveHeaderVatRate(calc: { lines: any[]; subtotal: number; vatAmount: number }): number {
+  const rates = Array.from(new Set((calc.lines || []).map((l: any) => Number(l.vatRate))));
+  if (rates.length === 1) return rates[0];
+  if (rates.length === 0) return 15;
+  return calc.subtotal > 0 ? round2((calc.vatAmount / calc.subtotal) * 100) : 0;
+}
+
 export function createSalesInvoice(body: any): any {
   const clients = getEntityList<any>('clients', []);
   const projects = getEntityList<any>('projects', []);
   const cli = clients.find((c) => c.id === body.clientId);
   const prj = projects.find((p) => p.id === body.projectId);
-  const invCount = getEntityList<any>('invoices', []).length + 1;
   const issueDate = (body.issueDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const resolvedPeriod = resolvePeriodByIdOrDate(body.fiscalPeriodId, issueDate);
+  const invoiceType = body.invoiceType || 'TAX_INVOICE';
+
+  // A standard (B2B) tax invoice must carry the buyer's real VAT number — never invent one.
+  const clientVat = String(cli?.taxNumber || cli?.vatNumber || body.clientVatNumber || '').trim();
+  if (invoiceType === 'TAX_INVOICE' && !clientVat) {
+    throw new Error(
+      `لا يمكن إصدار فاتورة ضريبية معيارية للعميل "${cli?.nameAr || body.clientName || 'غير محدد'}" لعدم وجود رقم ضريبي له؛ أضف الرقم الضريبي في بطاقة العميل أو اختر "فاتورة ضريبية مبسطة (B2C)"`,
+    );
+  }
+
+  const existingInvoices = getEntityList<any>('invoices', []);
+  const yearPrefix = `INV-${issueDate.slice(0, 4)}-`;
+  const invoiceNo = body.invoiceNo || nextDocNo(`INV:${issueDate.slice(0, 4)}`, yearPrefix, existingInvoices.map((i) => i.invoiceNo));
+  if (body.invoiceNo && existingInvoices.some((i) => i.invoiceNo === body.invoiceNo && i.id !== body.id)) {
+    throw new Error(`رقم الفاتورة ${body.invoiceNo} مستخدم مسبقاً؛ أرقام الفواتير يجب أن تكون فريدة`);
+  }
 
   const calc = Array.isArray(body.lines) && body.lines.length > 0
     ? enrichInvoiceLines(body.lines)
@@ -476,6 +547,8 @@ export function createSalesInvoice(body: any): any {
         totalAmount: Number(body.totalAmount || 0),
       };
 
+  const headerVatRate = deriveHeaderVatRate(calc);
+
   const currencyCode = body.currencyCode || prj?.currencyCode || 'SAR';
   const fxSub = convertToBase(calc.subtotal, currencyCode, issueDate).amountBase;
   const fxVat = convertToBase(calc.vatAmount, currencyCode, issueDate).amountBase;
@@ -483,12 +556,12 @@ export function createSalesInvoice(body: any): any {
 
   let inv: any = {
     id: body.id || uid('inv'),
-    invoiceNo: body.invoiceNo || `INV-${issueDate.slice(0, 4)}-${String(invCount).padStart(4, '0')}`,
-    invoiceType: body.invoiceType || 'TAX_INVOICE',
+    invoiceNo,
+    invoiceType,
     invoiceSubType: body.invoiceSubType || 'STANDARD',
     clientId: body.clientId || prj?.clientId || null,
     clientName: cli?.nameAr || body.clientName || 'العميل',
-    clientVatNumber: cli?.taxNumber || cli?.vatNumber || '310123456700003',
+    clientVatNumber: clientVat,
     projectId: body.projectId || null,
     projectName: prj?.nameAr || body.projectName || '',
     costCenterId: body.costCenterId || prj?.costCenterId || null,
@@ -501,7 +574,7 @@ export function createSalesInvoice(body: any): any {
     subtotal: calc.subtotal.toFixed(2),
     discountAmount: calc.discountAmount.toFixed(2),
     taxableAmount: calc.subtotal.toFixed(2),
-    vatRate: '15.00',
+    vatRate: headerVatRate.toFixed(2),
     vatAmount: calc.vatAmount.toFixed(2),
     totalAmount: calc.totalAmount.toFixed(2),
     subtotalBase: fxSub.toFixed(2),
@@ -649,6 +722,7 @@ export function updateSalesInvoice(invId: string, body: any): any {
       subtotal: calc.subtotal.toFixed(2),
       discountAmount: calc.discountAmount.toFixed(2),
       taxableAmount: calc.subtotal.toFixed(2),
+      vatRate: Array.isArray(body.lines) && body.lines.length > 0 ? deriveHeaderVatRate(calc).toFixed(2) : existing.vatRate,
       vatAmount: calc.vatAmount.toFixed(2),
       totalAmount: calc.totalAmount.toFixed(2),
       subtotalBase: fxSub.toFixed(2),
@@ -810,70 +884,234 @@ export function recordSalesInvoicePayment(invId: string, body: any): any {
   return { ...inv, payment: paymentRecord, success: true };
 }
 
-export function createCreditNoteAndPost(body: any): any {
-  const invList = getEntityList<any>('invoices', []);
-  const orig = invList.find((i) => i.id === body.originalInvoiceId);
-  if (!orig) throw new Error('الفاتورة الأصلية غير موجودة');
-  if (orig.status !== 'POSTED') throw new Error('يجب ترحيل الفاتورة الأصلية قبل إصدار إشعار دائن لها');
-
-  const issueDate = (body.issueDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
-  const resolvedPeriod = resolvePeriodByIdOrDate(orig.fiscalPeriodId, issueDate);
-  assertPeriodOpen(resolvedPeriod?.id || issueDate, `إصدار إشعار دائن للفاتورة ${orig.invoiceNo}`);
-
-  const cnt = getEntityList<any>('credit_notes', []).length + 1;
-  let note: any = {
-    id: uid('crn'),
-    invoiceNo: `CRN-${issueDate.slice(0, 4)}-${String(cnt).padStart(4, '0')}`,
-    invoiceType: 'CREDIT_NOTE',
-    invoiceSubType: orig.invoiceSubType || 'STANDARD',
-    originalInvoiceId: orig.id,
-    originalInvoiceNo: orig.invoiceNo,
-    clientId: orig.clientId,
-    clientName: orig.clientName,
-    clientVatNumber: orig.clientVatNumber,
-    projectId: orig.projectId,
-    projectName: orig.projectName,
-    fiscalPeriodId: resolvedPeriod?.id || orig.fiscalPeriodId,
-    issueDate,
-    currencyCode: orig.currencyCode || 'SAR',
-    lines: orig.lines || [],
-    subtotal: orig.subtotal,
-    discountAmount: orig.discountAmount || '0.00',
-    taxableAmount: orig.subtotal,
-    vatRate: orig.vatRate || '15.00',
-    vatAmount: orig.vatAmount,
-    totalAmount: orig.totalAmount,
-    subtotalBase: orig.subtotalBase || orig.subtotal,
-    vatAmountBase: orig.vatAmountBase || orig.vatAmount,
-    totalAmountBase: orig.totalAmountBase || orig.totalAmount,
-    status: 'POSTED',
-    zatcaStatus: 'NOT_SUBMITTED',
-    paymentStatus: 'PAID',
-    paidAmount: orig.totalAmount,
-    returnReason: body.returnReason || 'مردود مبيعات',
-    notes: body.notes || body.returnReason || null,
-    createdAt: new Date().toISOString(),
-  };
-
-  const je = buildInvoiceJournal(note, true);
-  if (je) {
-    note.journalEntryId = je.id;
-    note.journalEntryNo = je.entryNo;
+export function getInvoiceCreditSummary(orig: any, allInvoices?: any[]): {
+  creditedTotal: number;
+  remainingCreditable: number;
+  creditedByLine: Record<string, number>;
+} {
+  const list = allInvoices || getEntityList<any>('invoices', []);
+  const prior = list.filter((i) => i.invoiceType === 'CREDIT_NOTE' && i.originalInvoiceId === orig.id && i.status === 'POSTED');
+  const creditedByLine: Record<string, number> = {};
+  let creditedTotal = 0;
+  for (const n of prior) {
+    creditedTotal = round2(creditedTotal + Number(n.totalAmount || 0));
+    for (const l of Array.isArray(n.lines) ? n.lines : []) {
+      if (l.originLineId) creditedByLine[l.originLineId] = round2((creditedByLine[l.originLineId] || 0) + Number(l.total || 0));
+    }
   }
-  note = attachZatcaArtifacts(note);
-  saveEntityItem('credit_notes', note);
-  saveEntityItem('invoices', note);
+  return { creditedTotal, remainingCreditable: round2(Number(orig.totalAmount || 0) - creditedTotal), creditedByLine };
+}
 
-  recordAudit({
-    action: 'CREATE_CREDIT_NOTE',
-    schemaName: 'sales',
-    tableName: 'credit_notes',
-    entityId: note.id,
-    newValues: { invoiceNo: note.invoiceNo, originalInvoiceNo: orig.invoiceNo, totalAmount: note.totalAmount, journalEntryNo: note.journalEntryNo },
-    reason: note.returnReason,
+/**
+ * Credit note (إشعار دائن). Supports full, per-line (`lines: [{ lineId|lineNo, quantity }]`) and
+ * amount-based (`amount`, VAT-inclusive) returns. The total credited across all notes can never exceed
+ * the original invoice, and the original invoice's settled balance / credit status is updated so it can
+ * no longer be collected beyond what is still owed.
+ */
+export function createCreditNoteAndPost(body: any): any {
+  return runLocalAtomicTx(['invoices', 'credit_notes'], () => {
+    const invList = getEntityList<any>('invoices', []);
+    const orig = invList.find((i) => i.id === body.originalInvoiceId);
+    if (!orig) throw new Error('الفاتورة الأصلية غير موجودة');
+    if (orig.invoiceType === 'CREDIT_NOTE' || orig.invoiceType === 'DEBIT_NOTE') {
+      throw new Error('لا يمكن إصدار إشعار دائن على إشعار آخر؛ اختر الفاتورة الأصلية');
+    }
+    if (orig.status !== 'POSTED') throw new Error('يجب ترحيل الفاتورة الأصلية قبل إصدار إشعار دائن لها');
+
+    const issueDate = (body.issueDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    const resolvedPeriod = resolvePeriodByIdOrDate(orig.fiscalPeriodId, issueDate);
+    assertPeriodOpen(resolvedPeriod?.id || issueDate, `إصدار إشعار دائن للفاتورة ${orig.invoiceNo}`);
+    if (issueDate < String(orig.issueDate).slice(0, 10)) {
+      throw new Error('تاريخ الإشعار الدائن لا يمكن أن يسبق تاريخ الفاتورة الأصلية');
+    }
+
+    const { creditedTotal, remainingCreditable, creditedByLine } = getInvoiceCreditSummary(orig, invList);
+    if (remainingCreditable <= 0.009) {
+      throw new Error(`الفاتورة ${orig.invoiceNo} مُخفَّضة بالكامل بإشعارات دائنة سابقة ولا يوجد رصيد قابل للتخفيض`);
+    }
+
+    const origLines: any[] = Array.isArray(orig.lines) ? orig.lines : [];
+    const lineRemaining = (l: any) => round2(Number(l.total || 0) - (creditedByLine[l.id] || 0));
+    const valueLine = (l: any, share: number, desc: string) => {
+      const r = Number(l.vatRate ?? 15);
+      const net = round2(share / (1 + r / 100));
+      const vat = round2(share - net);
+      return {
+        id: `cn-${l.id}-${Math.round(share * 100)}`,
+        originLineId: l.id,
+        description: desc,
+        quantity: 1,
+        unitPrice: net,
+        discountPct: 0,
+        discountAmount: '0.00',
+        subtotal: net.toFixed(2),
+        vatRate: r,
+        vatAmount: vat.toFixed(2),
+        total: round2(net + vat).toFixed(2),
+        revenueAccountId: l.revenueAccountId || null,
+        revenueAccountCode: l.revenueAccountCode || null,
+        employeeId: l.employeeId || null,
+      };
+    };
+
+    let creditLines: any[] = [];
+    if (Array.isArray(body.lines) && body.lines.length > 0 && origLines.length > 0) {
+      // per-line return by quantity
+      for (const req of body.lines) {
+        const l = origLines.find((x) => x.id === req.lineId || x.lineNo === Number(req.lineNo));
+        if (!l) throw new Error('بند الفاتورة المطلوب إرجاعه غير موجود');
+        const qty = Number(req.quantity ?? 0);
+        if (!(qty > 0)) throw new Error('كمية المرتجع يجب أن تكون أكبر من صفر');
+        if (qty > Number(l.quantity) + 1e-9) throw new Error(`كمية المرتجع للبند "${l.description}" تتجاوز الكمية المفوترة (${l.quantity})`);
+        const gross = round2(qty * Number(l.unitPrice || 0));
+        const disc = round2(gross * (Number(l.discountPct || 0) / 100));
+        const net = round2(gross - disc);
+        const vat = round2(net * (Number(l.vatRate ?? 15) / 100));
+        const tot = round2(net + vat);
+        if (tot > lineRemaining(l) + 0.01) {
+          throw new Error(`مرتجع البند "${l.description}" (${tot.toFixed(2)}) يتجاوز المتبقي القابل للتخفيض (${lineRemaining(l).toFixed(2)})`);
+        }
+        creditLines.push({
+          id: `cn-${l.id}-${creditLines.length + 1}`,
+          originLineId: l.id,
+          description: l.description,
+          quantity: qty,
+          unitPrice: Number(l.unitPrice || 0),
+          discountPct: Number(l.discountPct || 0),
+          discountAmount: disc.toFixed(2),
+          subtotal: net.toFixed(2),
+          vatRate: Number(l.vatRate ?? 15),
+          vatAmount: vat.toFixed(2),
+          total: tot.toFixed(2),
+          revenueAccountId: l.revenueAccountId || null,
+          revenueAccountCode: l.revenueAccountCode || null,
+          employeeId: l.employeeId || null,
+        });
+      }
+    } else if (body.amount != null && body.amount !== '') {
+      // amount-based partial return (VAT-inclusive), allocated across the invoice lines by their weight
+      const amount = round2(Number(body.amount));
+      if (!(amount > 0)) throw new Error('مبلغ الإشعار الدائن يجب أن يكون أكبر من صفر');
+      if (amount > remainingCreditable + 0.01) {
+        throw new Error(`مبلغ الإشعار الدائن (${amount.toFixed(2)}) يتجاوز المتبقي القابل للتخفيض من الفاتورة (${remainingCreditable.toFixed(2)})`);
+      }
+      if (origLines.length === 0) {
+        creditLines = [valueLine({ id: 'hdr', vatRate: Number(orig.vatRate || 15) }, amount, 'مرتجع جزئي من الفاتورة')];
+        creditLines[0].originLineId = null;
+      } else {
+        const base = origLines.map((l) => ({ l, cap: lineRemaining(l) })).filter((x) => x.cap > 0.009);
+        const capSum = base.reduce((s, x) => s + x.cap, 0);
+        let allocated = 0;
+        base.forEach((x, idx) => {
+          const share = idx === base.length - 1 ? round2(amount - allocated) : round2((amount * x.cap) / capSum);
+          allocated = round2(allocated + share);
+          if (share > 0.009) creditLines.push(valueLine(x.l, Math.min(share, x.cap), `مرتجع جزئي — ${x.l.description}`));
+        });
+      }
+    } else if (origLines.length > 0) {
+      // full return of everything still creditable
+      for (const l of origLines) {
+        const rem = lineRemaining(l);
+        if (rem <= 0.009) continue;
+        if (!creditedByLine[l.id]) {
+          creditLines.push({ ...l, id: `cn-${l.id}`, originLineId: l.id });
+        } else {
+          creditLines.push(valueLine(l, rem, `مرتجع الباقي — ${l.description}`));
+        }
+      }
+    } else {
+      creditLines = [valueLine({ id: 'hdr', vatRate: Number(orig.vatRate || 15) }, remainingCreditable, 'مرتجع كامل من الفاتورة')];
+      creditLines[0].originLineId = null;
+    }
+
+    const sub = round2(creditLines.reduce((s, l) => s + Number(l.subtotal || 0), 0));
+    const vatAmt = round2(creditLines.reduce((s, l) => s + Number(l.vatAmount || 0), 0));
+    const disc = round2(creditLines.reduce((s, l) => s + Number(l.discountAmount || 0), 0));
+    const total = round2(sub + vatAmt);
+    if (total <= 0) throw new Error('لا توجد قيمة قابلة للتخفيض في الإشعار الدائن');
+    if (total > remainingCreditable + 0.01) {
+      throw new Error(`إجمالي الإشعار الدائن (${total.toFixed(2)}) يتجاوز المتبقي القابل للتخفيض (${remainingCreditable.toFixed(2)})`);
+    }
+
+    const ratio = Number(orig.totalAmount) > 0 ? total / Number(orig.totalAmount) : 1;
+    const year = issueDate.slice(0, 4);
+    const creditNoteNos = getEntityList<any>('credit_notes', []).map((n) => n.invoiceNo);
+    let note: any = {
+      id: uid('crn'),
+      invoiceNo: nextDocNo(`CRN:${year}`, `CRN-${year}-`, [...creditNoteNos, ...invList.map((i) => i.invoiceNo)]),
+      invoiceType: 'CREDIT_NOTE',
+      invoiceSubType: orig.invoiceSubType || 'STANDARD',
+      originalInvoiceId: orig.id,
+      originalInvoiceNo: orig.invoiceNo,
+      clientId: orig.clientId,
+      clientName: orig.clientName,
+      clientVatNumber: orig.clientVatNumber,
+      projectId: orig.projectId,
+      projectName: orig.projectName,
+      costCenterId: orig.costCenterId || null,
+      branchId: orig.branchId || null,
+      fiscalPeriodId: resolvedPeriod?.id || orig.fiscalPeriodId,
+      issueDate,
+      currencyCode: orig.currencyCode || 'SAR',
+      lines: creditLines,
+      subtotal: sub.toFixed(2),
+      discountAmount: disc.toFixed(2),
+      taxableAmount: sub.toFixed(2),
+      vatRate: orig.vatRate || '15.00',
+      vatAmount: vatAmt.toFixed(2),
+      totalAmount: total.toFixed(2),
+      subtotalBase: round2(Number(orig.subtotalBase || orig.subtotal) * ratio).toFixed(2),
+      vatAmountBase: round2(Number(orig.vatAmountBase || orig.vatAmount) * ratio).toFixed(2),
+      totalAmountBase: round2(Number(orig.totalAmountBase || orig.totalAmount) * ratio).toFixed(2),
+      status: 'POSTED',
+      zatcaStatus: 'NOT_SUBMITTED',
+      paymentStatus: 'PAID',
+      paidAmount: total.toFixed(2),
+      returnReason: body.returnReason || 'مردود مبيعات',
+      notes: body.notes || body.returnReason || null,
+      createdAt: new Date().toISOString(),
+    };
+
+    const je = buildInvoiceJournal(note, true);
+    if (je) {
+      note.journalEntryId = je.id;
+      note.journalEntryNo = je.entryNo;
+    }
+    note = attachZatcaArtifacts(note);
+    saveEntityItem('credit_notes', note);
+    saveEntityItem('invoices', note);
+
+    // Settle the original invoice: credited amount reduces what the customer still owes.
+    const newCredited = round2(creditedTotal + total);
+    const oldPaid = Number(orig.paidAmount || 0);
+    const cashPaid = round2(Math.max(0, oldPaid - creditedTotal));
+    const settled = round2(cashPaid + newCredited);
+    const totalOrig = Number(orig.totalAmount || 0);
+    orig.creditedAmount = newCredited.toFixed(2);
+    orig.creditStatus = newCredited >= totalOrig - 0.01 ? 'FULL' : 'PARTIAL';
+    orig.creditNoteIds = [...(Array.isArray(orig.creditNoteIds) ? orig.creditNoteIds : []), note.id];
+    orig.paidAmount = Math.min(totalOrig, settled).toFixed(2);
+    orig.creditRefundDue = settled > totalOrig + 0.01 ? round2(settled - totalOrig).toFixed(2) : '0.00';
+    orig.paymentStatus = settled >= totalOrig - 0.01 ? 'PAID' : settled > 0.01 ? 'PARTIALLY_PAID' : 'UNPAID';
+    saveEntityItem('invoices', orig);
+
+    recordAudit({
+      action: 'CREATE_CREDIT_NOTE',
+      schemaName: 'sales',
+      tableName: 'credit_notes',
+      entityId: note.id,
+      newValues: {
+        invoiceNo: note.invoiceNo,
+        originalInvoiceNo: orig.invoiceNo,
+        totalAmount: note.totalAmount,
+        creditStatus: orig.creditStatus,
+        journalEntryNo: note.journalEntryNo,
+      },
+      reason: note.returnReason,
+    });
+
+    return note;
   });
-
-  return note;
 }
 
 export function autoGenerateSalesInvoicesFromAssignments(body: any): any {
@@ -898,6 +1136,7 @@ export function autoGenerateSalesInvoicesFromAssignments(body: any): any {
   let totalAmount = 0;
   let subtotalAmount = 0;
   const generatedIds: string[] = [];
+  const skipped: Array<{ projectId: string; projectName: string; clientName: string; reason: string }> = [];
   const existingInvoices = getEntityList<any>('invoices', []).filter(
     (inv) => inv.status !== 'CANCELLED' && inv.invoiceType !== 'CREDIT_NOTE',
   );
@@ -986,18 +1225,28 @@ export function autoGenerateSalesInvoicesFromAssignments(body: any): any {
     // Safe autoPost: only auto-post if period is OPEN, otherwise DRAFT to prevent period-closed validation error
     const canAutoPost = Boolean(body?.autoPost) && period?.status === 'OPEN';
 
-    const created = createSalesInvoice({
-      clientId: prj.clientId || cli?.id,
-      clientName: cli?.nameAr || prj.clientName || 'العميل المعتمد',
-      projectId: prj.id,
-      projectName: prj.nameAr,
-      fiscalPeriodId: period?.id || body?.fiscalPeriodId || 'fp-2026-11',
-      issueDate,
-      currencyCode: prj.currencyCode || 'SAR',
-      status: canAutoPost ? 'POSTED' : 'DRAFT',
-      autoPost: canAutoPost,
-      lines,
-    });
+    let created: any;
+    try {
+      created = createSalesInvoice({
+        clientId: prj.clientId || cli?.id,
+        clientName: cli?.nameAr || prj.clientName || 'العميل المعتمد',
+        projectId: prj.id,
+        projectName: prj.nameAr,
+        fiscalPeriodId: period?.id || body?.fiscalPeriodId || 'fp-2026-11',
+        issueDate,
+        currencyCode: prj.currencyCode || 'SAR',
+        status: canAutoPost ? 'POSTED' : 'DRAFT',
+        autoPost: canAutoPost,
+        lines,
+      });
+    } catch (e: any) {
+      // One client without a VAT number must not abort the whole monthly batch: skip it and report why.
+      if (String(e?.message || '').includes('رقم ضريبي')) {
+        skipped.push({ projectId: prj.id, projectName: prj.nameAr, clientName: cli?.nameAr || prj.clientName || '', reason: e.message });
+        continue;
+      }
+      throw e;
+    }
 
     generatedIds.push(created.id);
     count++;
@@ -1005,12 +1254,28 @@ export function autoGenerateSalesInvoicesFromAssignments(body: any): any {
     totalAmount += Number(created.totalAmount || 0);
   }
 
-  return { success: true, count, subtotalAmount: round2(subtotalAmount), totalAmount: round2(totalAmount), generatedIds };
+  return { success: true, count, subtotalAmount: round2(subtotalAmount), totalAmount: round2(totalAmount), generatedIds, skipped };
 }
 
 // ============================================================================
 // 3. Purchases, Vendor Payments & Debit Notes Cycle
 // ============================================================================
+
+/** Blocks entering the same supplier invoice number twice for one vendor (double-payment risk). */
+function assertVendorInvoiceNoUnique(list: any[], vendorId: string | undefined, vendorInvoiceNo: string | null | undefined, selfId: string | undefined): void {
+  const key = String(vendorInvoiceNo || '').trim().toLowerCase();
+  if (!key) return;
+  const dup = list.find(
+    (i) =>
+      i.id !== selfId &&
+      i.status !== 'CANCELLED' &&
+      String(i.vendorId || '') === String(vendorId || '') &&
+      String(i.vendorInvoiceNo || '').trim().toLowerCase() === key,
+  );
+  if (dup) {
+    throw new Error(`رقم فاتورة المورد "${vendorInvoiceNo}" مسجل مسبقاً لنفس المورد (${dup.invoiceNo}) — لتفادي الدفع المزدوج لا يمكن تكراره`);
+  }
+}
 
 export function createPurchaseInvoiceItem(body: any): any {
   const vendors = getEntityList<any>('vendors', []);
@@ -1020,20 +1285,22 @@ export function createPurchaseInvoiceItem(body: any): any {
   const p = projects.find((x) => x.id === body.projectId);
   const issueDate = (body.issueDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const period = resolvePeriodByIdOrDate(body.fiscalPeriodId, issueDate);
-  const cnt = getEntityList<any>('purchase_invoices', []).length + 1;
-
+  const existingPurchases = getEntityList<any>('purchase_invoices', []);
+  assertVendorInvoiceNoUnique(existingPurchases, body.vendorId, body.vendorInvoiceNo, undefined);
+  const pPrefix = `PINV-${issueDate.slice(0, 4)}-`;
+  const purchaseInvoiceNo = body.invoiceNo || nextDocNo(`PINV:${issueDate.slice(0, 4)}`, pPrefix, existingPurchases.map((i) => i.invoiceNo));
   let st = 0;
   let vt = 0;
   const lines = (Array.isArray(body.lines) ? body.lines : []).map((l: any, idx: number) => {
     const qty = Number(l.quantity ?? 1);
     const price = Number(l.unitPrice ?? 0);
     const disc = Number(l.discountAmount ?? 0);
-    const net = Math.max(0, qty * price - disc);
+    const net = Math.max(0, round2(round2(qty * price) - round2(disc)));
     const vatR = Number(l.vatRate ?? 15);
-    const vat = net * (vatR / 100);
+    const vat = round2(net * (vatR / 100));
     const acc = accounts.find((a) => a.id === l.expenseAccountId || a.code === l.expenseAccountId);
-    st += net;
-    vt += vat;
+    st = round2(st + net);
+    vt = round2(vt + vat);
     return {
       ...l,
       id: l.id || `pline-${idx + 1}`,
@@ -1050,7 +1317,7 @@ export function createPurchaseInvoiceItem(body: any): any {
   const tot = round2(st + vt);
   const item = {
     id: body.id || uid('pinv'),
-    invoiceNo: body.invoiceNo || `PINV-${issueDate.slice(0, 4)}-${String(cnt).padStart(4, '0')}`,
+    invoiceNo: purchaseInvoiceNo,
     invoiceType: 'PURCHASE_INVOICE',
     vendorId: body.vendorId,
     vendorName: v?.nameAr || body.vendorName || 'مورد',
@@ -1274,6 +1541,12 @@ export function updatePurchaseInvoiceItem(invId: string, body: any): any {
     const issueDate = (body.issueDate || existing.issueDate).slice(0, 10);
     const period = resolvePeriodByIdOrDate(body.fiscalPeriodId || existing.fiscalPeriodId, issueDate);
     assertPeriodOpen(period?.id || issueDate, `تعديل فاتورة المشتريات ${existing.invoiceNo}`);
+    assertVendorInvoiceNoUnique(
+      list,
+      vendorId,
+      body.vendorInvoiceNo !== undefined ? body.vendorInvoiceNo : existing.vendorInvoiceNo,
+      existing.id,
+    );
 
     const wasPosted = existing.status === 'POSTED';
     if (wasPosted && existing.journalEntryId) {
@@ -1292,12 +1565,12 @@ export function updatePurchaseInvoiceItem(invId: string, body: any): any {
       const qty = Number(l.quantity ?? 1);
       const price = Number(l.unitPrice ?? 0);
       const disc = Number(l.discountAmount ?? 0);
-      const net = Math.max(0, qty * price - disc);
+      const net = Math.max(0, round2(round2(qty * price) - round2(disc)));
       const vatR = Number(l.vatRate ?? 15);
-      const vat = net * (vatR / 100);
+      const vat = round2(net * (vatR / 100));
       const acc = accounts.find((a) => a.id === l.expenseAccountId || a.code === l.expenseAccountId);
-      st += net;
-      vt += vat;
+      st = round2(st + net);
+      vt = round2(vt + vat);
       return {
         ...l,
         id: l.id || `pline-${idx + 1}`,
@@ -1418,8 +1691,12 @@ export function createDebitNoteAndPost(body: any): any {
   const total = Number(orig.totalAmount || 0);
   const vat = Number(orig.vatAmount || 0);
   const cur = orig.currencyCode || 'SAR';
-  const cnt = getEntityList<any>('debit_notes', []).length + 1;
-  const noteNo = `DBN-${issueDate.slice(0, 4)}-${String(cnt).padStart(4, '0')}`;
+  const priorDebit = getEntityList<any>('debit_notes', []).find((n) => n.originalInvoiceId === orig.id && n.status !== 'CANCELLED');
+  if (priorDebit) {
+    throw new Error(`صدر إشعار مدين سابق (${priorDebit.invoiceNo}) على فاتورة المشتريات ${orig.invoiceNo}؛ لا يمكن تخفيضها مرة ثانية`);
+  }
+  const debitNos = getEntityList<any>('debit_notes', []).map((n) => n.invoiceNo);
+  const noteNo = nextDocNo(`DBN:${issueDate.slice(0, 4)}`, `DBN-${issueDate.slice(0, 4)}-`, debitNos);
 
   const projects = getEntityList<any>('projects', []);
   const prj = orig.projectId ? projects.find((x) => x.id === orig.projectId || x.code === orig.projectId) : null;
@@ -1574,7 +1851,7 @@ export function createAssetItem(body: any): any {
 
   const asset = {
     id: body.id || uid('ast'),
-    assetNo: body.assetNo || `AST-${String(getEntityList('assets', []).length + 1).padStart(4, '0')}`,
+    assetNo: body.assetNo || nextDocNo('AST', 'AST-', getEntityList<any>('assets', []).map((a) => a.assetNo)),
     name: body.name || 'أصل تقني',
     categoryId: body.categoryId || cat?.id,
     categoryName: cat?.nameAr || 'أصول تقنية ومعدات',
@@ -2185,12 +2462,13 @@ export function createCustodyItem(body: any): any {
   const emp = emps.find((e) => e.id === body.employeeId || e.code === body.employeeId);
   const acc = resolveTreasuryOrGlAccount(body.disbursedFromAccountId, '10201');
   const ccMeta = resolveEmployeeCostCenterMeta(emp, body.costCenterId);
-  const cnt = getEntityList<any>('custodies', []).length + 1;
+  const cstYear = String(new Date().getFullYear());
+  const custodyNo = nextDocNo(`CST:${cstYear}`, `CST-${cstYear}-`, getEntityList<any>('custodies', []).map((c) => c.custody_no));
 
   const item = computeCustodyMetrics({
     id: body.id || uid('cst'),
     company_id: 'cmp-01',
-    custody_no: `CST-${new Date().getFullYear()}-${String(cnt).padStart(4, '0')}`,
+    custody_no: custodyNo,
     employee_id: emp?.id || body.employeeId,
     employeeCode: emp?.code || '',
     employeeNameAr: emp?.fullNameAr || 'أمين عهدة',

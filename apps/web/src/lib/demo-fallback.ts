@@ -1,5 +1,5 @@
 import { getStoredCompany, saveStoredCompany } from './storage-company';
-import { getEntityList, saveEntityItem, deleteEntityItem, replaceEntityList, uid } from './local-store';
+import { getEntityList, saveEntityItem, deleteEntityItem, replaceEntityList, nextDocNo, uid } from './local-store';
 import {
   sha256Hex,
   recordAudit,
@@ -228,6 +228,56 @@ function collectEntityJournalIds(rec: any, out: Set<string>): void {
   if (Array.isArray(rec.settlements)) {
     for (const s of rec.settlements) if (s?.journalEntryId) out.add(String(s.journalEntryId));
   }
+}
+
+function collectAllJournalIds(rec: any, out: Set<string>): void {
+  if (!rec || typeof rec !== 'object') return;
+  for (const [k, v] of Object.entries(rec)) {
+    if (typeof v === 'string' && /journalentryid$/i.test(k) && v) out.add(v);
+  }
+  for (const key of ['payments', 'settlements', 'transfers']) {
+    if (Array.isArray(rec[key])) for (const x of rec[key]) collectAllJournalIds(x, out);
+  }
+}
+
+/**
+ * Read-only check of the posted accounting history tied to an employee. Deleting an employee that
+ * has posted journal entries would erase part of the ledger, so the UI/engine require archiving
+ * (termination) instead, unless an explicit, documented purge of OPEN-period test data is requested.
+ */
+function assessEmployeeDeletion(delEmp: any): {
+  postedEntries: number;
+  closedPeriodEntries: number;
+  entryNos: string[];
+  totalDebitBase: number;
+  canPurge: boolean;
+} {
+  const ids = new Set<string>();
+  for (const key of ['loans', 'custodies', 'treasury_vouchers', 'cheques']) {
+    for (const row of getEntityList<any>(key, [])) if (belongsToEmployeeStrict(row, delEmp)) collectAllJournalIds(row, ids);
+  }
+  for (const key of ['payroll_runs', 'revenue_runs']) {
+    for (const run of getEntityList<any>(key, [])) {
+      if (Array.isArray(run.lines) && run.lines.some((l: any) => belongsToEmployeeStrict(l, delEmp))) collectAllJournalIds(run, ids);
+    }
+  }
+  for (const inv of getEntityList<any>('invoices', [])) {
+    const lines = Array.isArray(inv.lines) ? inv.lines : [];
+    if (belongsToEmployeeStrict(inv, delEmp) || lines.some((l: any) => belongsToEmployeeStrict(l, delEmp))) collectAllJournalIds(inv, ids);
+  }
+  const jes = getEntityList<any>('journal_entries', []);
+  for (const je of jes) {
+    if (je.status === 'POSTED' && Array.isArray(je.lines) && je.lines.some((l: any) => belongsToEmployeeStrict(l, delEmp))) ids.add(je.id);
+  }
+  const entries = jes.filter((j) => ids.has(j.id) && j.status === 'POSTED');
+  const closed = entries.filter((j) => resolvePeriodByIdOrDate(null, String(j.entryDate || '').slice(0, 10))?.status === 'CLOSED');
+  return {
+    postedEntries: entries.length,
+    closedPeriodEntries: closed.length,
+    entryNos: entries.slice(0, 8).map((j) => j.entryNo).filter(Boolean),
+    totalDebitBase: round2Val(entries.reduce((s, j) => s + Number(j.totalDebitBase || 0), 0)),
+    canPurge: closed.length === 0,
+  };
 }
 
 /**
@@ -997,9 +1047,34 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       if (method === 'DELETE' && !subAction) {
         if (empIndex >= 0) {
           const delEmp = emps[empIndex];
+          const assess = assessEmployeeDeletion(delEmp);
+          const dq = new URLSearchParams(path.includes('?') ? path.split('?')[1] : '');
+          const purge = dq.get('purge') === '1';
+          const purgeReason = String(dq.get('reason') || '').trim();
+          if (assess.postedEntries > 0) {
+            const nm = delEmp.fullNameAr || delEmp.code;
+            if (!purge) {
+              throw new Error(
+                `لا يمكن حذف الموظف "${nm}" لوجود ${assess.postedEntries} قيد محاسبي مرحّل مرتبط به (${assess.entryNos.join('، ')}). الحذف يمحو جزءاً من الأستاذ العام؛ استخدم "إنهاء الخدمة" لأرشفته مع بقاء سجل التدقيق والقيود.`,
+              );
+            }
+            if (assess.closedPeriodEntries > 0) {
+              throw new Error(`لا يمكن الحذف النهائي: ${assess.closedPeriodEntries} من القيود المرتبطة بالموظف "${nm}" في فترات مالية مقفلة. استخدم "إنهاء الخدمة" بدلاً من الحذف.`);
+            }
+            if (purgeReason.length < 5) {
+              throw new Error('الحذف النهائي مع القيود المرحّلة يتطلب سبباً موثّقاً (5 أحرف على الأقل)');
+            }
+          }
           deleteEntityItem('employees', delEmp.id);
           cascadeDeleteEmployee(delEmp);
-          recordAudit({ action: 'DELETE_EMPLOYEE', schemaName: 'hr', tableName: 'employees', entityId: delEmp.id, oldValues: { code: delEmp.code, fullNameAr: delEmp.fullNameAr }, reason: 'حذف ملف موظف وكافة ارتباطاته المالية والتشغيلية' });
+          recordAudit({
+            action: assess.postedEntries > 0 ? 'PURGE_EMPLOYEE_WITH_POSTED_ENTRIES' : 'DELETE_EMPLOYEE',
+            schemaName: 'hr',
+            tableName: 'employees',
+            entityId: delEmp.id,
+            oldValues: { code: delEmp.code, fullNameAr: delEmp.fullNameAr, postedEntriesRemoved: assess.postedEntries, entryNos: assess.entryNos, totalDebitBase: assess.totalDebitBase },
+            reason: purgeReason || 'حذف ملف موظف وكافة ارتباطاته التشغيلية (بدون قيود مرحّلة)',
+          });
         }
         return { success: true, message: 'تم حذف الموظف بنجاح' };
       }
@@ -2373,10 +2448,14 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         if (Math.abs(Number(je.totalDebitBase) - Number(je.totalCreditBase)) > 0.01 || Number(je.totalDebitBase) <= 0) {
           throw new Error('لا يمكن ترحيل قيد غير متوازن (مجموع المدين لا يساوي مجموع الدائن) أو صفري');
         }
-        const seq = list.filter((j) => j.status === 'POSTED').length + 1;
+        for (const line of (je.lines || [])) {
+          if (Number(line.debitBase || 0) > 0.005 && Number(line.creditBase || 0) > 0.005) {
+            throw new Error(`لا يمكن ترحيل سطر قيد يحمل مبلغاً مديناً ودائناً معاً (الحساب ${line.accountCode || line.accountId})؛ افصلهما في سطرين`);
+          }
+        }
         const year = (je.entryDate || new Date().toISOString().slice(0, 10)).slice(0, 4);
         je.status = 'POSTED';
-        je.entryNo = je.entryNo || `JE-${year}-${String(seq).padStart(4, '0')}`;
+        je.entryNo = je.entryNo || nextDocNo(`JE:${year}`, `JE-${year}-`, list.map((j) => j.entryNo));
         je.postedAt = new Date().toISOString();
         je.rowVersion = (je.rowVersion || 1) + 1;
         saveEntityItem('journal_entries', je);
@@ -3795,10 +3874,9 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
           const projects = getEntityList('projects', []);
           const cli = clients.find((c) => c.id === body.clientId);
           const prj = projects.find((p) => p.id === body.projectId);
-          const invCount = getEntityList('invoices', []).length + 1;
-          body.invoiceNo = body.invoiceNo || `INV-2026-${String(invCount).padStart(4, '0')}`;
+          body.invoiceNo = body.invoiceNo || nextDocNo('INV:legacy', `INV-${new Date().getFullYear()}-`, getEntityList('invoices', []).map((x: any) => x.invoiceNo));
           body.clientName = cli?.nameAr || body.clientName || 'العميل';
-          body.clientVatNumber = cli?.taxNumber || cli?.vatNumber || '310123456700003';
+          body.clientVatNumber = cli?.taxNumber || cli?.vatNumber || body.clientVatNumber || '';
           body.projectName = prj?.nameAr || body.projectName || '';
           body.currencyCode = body.currencyCode || 'SAR';
           body.status = body.status || 'POSTED';
@@ -4718,6 +4796,12 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
   }
 
   // 5. Employees & Placement (Clean Dynamic List)
+  if (path.includes('/employees') && path.split('?')[0].replace(/\/$/, '').endsWith('/deletion-check')) {
+    const segs = path.split('?')[0].split('/').filter(Boolean);
+    const target = getEntityList<any>('employees', []).find((e: any) => e.id === segs[1] || e.code === segs[1]);
+    if (!target) return { postedEntries: 0, closedPeriodEntries: 0, entryNos: [], totalDebitBase: 0, canPurge: true };
+    return assessEmployeeDeletion(target);
+  }
   if (path.includes('/employees')) {
     const emps = getEntityList('employees', []);
     if (path.includes('/cost')) {

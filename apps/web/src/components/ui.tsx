@@ -164,7 +164,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastCtx.Provider value={{ push }}>
       {children}
-      <div className="fixed bottom-5 start-5 z-[110] flex w-96 max-w-[92vw] flex-col gap-2.5 pointer-events-none">
+      <div className="fixed bottom-5 start-5 z-[10100] flex w-96 max-w-[92vw] flex-col gap-2.5 pointer-events-none">
         {items.map((t) => {
           const isErr = t.kind === 'error';
           const isOk = t.kind === 'success';
