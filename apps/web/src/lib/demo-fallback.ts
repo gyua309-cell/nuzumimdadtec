@@ -3512,6 +3512,17 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
         else if (urlId && path.split('?')[0].split('/').filter(Boolean).length >= 2) body.id = urlId;
       }
       if (typeof body === 'object' && body !== null) {
+        // 0) Exchange-rate guards: a zero/negative/non-numeric rate silently corrupts every converted amount.
+        if ((targetKey === 'exchange_rates' || targetKey === 'currencies') && (method === 'POST' || method === 'PATCH' || method === 'PUT')) {
+          const rawRate = targetKey === 'exchange_rates' ? body.rate : body.exchangeRate;
+          if (rawRate !== undefined || (targetKey === 'exchange_rates' && method === 'POST')) {
+            const r = Number(rawRate);
+            if (!Number.isFinite(r) || r <= 0) throw new Error('سعر الصرف يجب أن يكون رقماً أكبر من صفر');
+          }
+          if (targetKey === 'exchange_rates' && body.fromCurrency && body.toCurrency && String(body.fromCurrency).toUpperCase() === String(body.toCurrency).toUpperCase()) {
+            throw new Error('لا يمكن تسجيل سعر صرف بين نفس العملة');
+          }
+        }
         // 1) Employee enrichment
         if (targetKey === 'employees') {
           const departments = getEntityList('departments', defaultDepartments);

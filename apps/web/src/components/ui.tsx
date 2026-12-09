@@ -161,6 +161,20 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     setItems((s) => [...s, { ...t, id }]);
     setTimeout(() => setItems((s) => s.filter((x) => x.id !== id)), t.kind === 'error' ? 7000 : 3800);
   }, []);
+  // Accounting warnings returned by the engine (e.g. overdraft) are surfaced as a long-lived notice.
+  useEffect(() => {
+    const onWarn = (ev: Event) => {
+      const warnings: unknown = (ev as CustomEvent).detail?.warnings;
+      if (!Array.isArray(warnings)) return;
+      for (const w of warnings) {
+        const id = Date.now() + Math.random();
+        setItems((s) => [...s, { id, kind: 'info', text: '⚠ تنبيه محاسبي', detail: String(w) }]);
+        setTimeout(() => setItems((s) => s.filter((x) => x.id !== id)), 12000);
+      }
+    };
+    window.addEventListener('idham:warning', onWarn);
+    return () => window.removeEventListener('idham:warning', onWarn);
+  }, []);
   return (
     <ToastCtx.Provider value={{ push }}>
       {children}

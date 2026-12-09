@@ -5,6 +5,7 @@
  */
 
 import { deleteEntityItem, getEntityList, nextDocNo, replaceEntityList, runLocalAtomicTx, saveEntityItem, uid } from './local-store';
+import { assertNotBeforeDocument } from './doc-validation';
 import {
   assertPeriodOpen,
   convertToBase,
@@ -19,6 +20,34 @@ import {
 } from './fallback-engine';
 
 const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+
+/** A voucher that settles an invoice can never be dated before that invoice. */
+function assertVoucherNotBeforeInvoice(v: { voucherDate?: string; invoiceId?: string | null; purchaseInvoiceId?: string | null }): void {
+  const date = String(v.voucherDate || '').slice(0, 10);
+  if (v.invoiceId) {
+    const inv = getEntityList<any>('invoices', []).find((i) => i.id === v.invoiceId || i.invoiceNo === v.invoiceId);
+    if (inv) assertNotBeforeDocument(date, inv.issueDate, `الفاتورة ${inv.invoiceNo}`);
+  }
+  if (v.purchaseInvoiceId) {
+    const inv = getEntityList<any>('purchase_invoices', []).find((i) => i.id === v.purchaseInvoiceId || i.invoiceNo === v.purchaseInvoiceId);
+    if (inv) assertNotBeforeDocument(date, inv.issueDate, `فاتورة المشتريات ${inv.invoiceNo}`);
+  }
+}
+
+/**
+ * Overdraft control for a cash/bank GL account. Returns a Arabic warning when the outflow would make the
+ * balance negative; throws instead when the treasury account is configured with `blockOverdraft`.
+ */
+export function evaluateTreasuryOutflow(glCode: string | null | undefined, outflowBase: number, label: string): string | null {
+  if (!glCode || !(outflowBase > 0)) return null;
+  const acc = getEnrichedTreasuryAccounts().find((a) => a.glAccountCode === glCode);
+  if (!acc) return null;
+  const after = round2(Number(acc.balance || 0) - outflowBase);
+  if (after >= -0.005) return null;
+  const msg = `${label}: رصيد «${acc.name}» سيصبح سالباً (${after.toFixed(2)}) بعد هذه الحركة — الرصيد الحالي ${Number(acc.balance || 0).toFixed(2)}`;
+  if (acc.blockOverdraft === true) throw new Error(`${msg}. الحساب مضبوط لمنع السحب على المكشوف`);
+  return msg;
+}
 
 function resolveEmployeeAndDims(input: {
   employeeId?: string | null;
@@ -164,6 +193,7 @@ export function createTreasuryAccount(body: any): any {
     glAccountNameAr: glAcc.nameAr,
     branchId: body?.branchId || null,
     treasurerEmployeeId: body?.treasurerEmployeeId || null,
+    blockOverdraft: body?.blockOverdraft === true,
     isActive: body?.isActive !== false,
     notes: body?.notes || null,
     createdAt: new Date().toISOString(),
@@ -216,6 +246,7 @@ export function updateTreasuryAccount(id: string, body: any): any {
       iban: body?.iban !== undefined ? body.iban : cur.iban,
       treasurerEmployeeId: body?.treasurerEmployeeId !== undefined ? body.treasurerEmployeeId : cur.treasurerEmployeeId,
       branchId: body?.branchId !== undefined ? body.branchId : cur.branchId,
+      blockOverdraft: body?.blockOverdraft !== undefined ? body.blockOverdraft === true : cur.blockOverdraft === true,
       notes: body?.notes !== undefined ? body.notes : cur.notes,
       isActive: body?.isActive !== undefined ? body.isActive : cur.isActive,
     });
@@ -326,6 +357,7 @@ export function listTreasuryVouchers(query: {
 export function createTreasuryVoucher(body: any): any {
   const voucherType: 'RECEIPT' | 'PAYMENT' = body?.voucherType === 'PAYMENT' ? 'PAYMENT' : 'RECEIPT';
   const voucherDate = String(body?.voucherDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  assertVoucherNotBeforeInvoice({ voucherDate, invoiceId: body?.invoiceId, purchaseInvoiceId: body?.purchaseInvoiceId });
   const period = assertPeriodOpen(voucherDate, voucherType === 'RECEIPT' ? 'إصدار سند قبض' : 'إصدار سند صرف');
   const amt = round2(Number(body?.amount || body?.amountTx || 0));
   if (amt <= 0) throw new Error('يجب إدخال مبلغ أكبر من الصفر');
@@ -466,6 +498,7 @@ export function postTreasuryVoucher(id: string): any {
   if (v.status === 'CANCELLED') throw new Error('لا يمكن ترحيل سند ملغى');
 
   assertPeriodOpen(v.fiscalPeriodId || v.voucherDate, `ترحيل سند ${v.voucherNo}`);
+  assertVoucherNotBeforeInvoice(v);
 
   const amt = round2(Number(v.amountTx || 0));
   const chequeGl = v.voucherType === 'RECEIPT'
@@ -474,6 +507,10 @@ export function postTreasuryVoucher(id: string): any {
 
   const treasuryGlCode = v.paymentMethod === 'CHEQUE' ? chequeGl : (v.treasuryGlCode || '10101');
   const counterCode = v.counterAccountCode || (v.voucherType === 'RECEIPT' ? '10301' : '50401');
+
+  const overdraftWarning = v.voucherType === 'PAYMENT' && v.paymentMethod !== 'CHEQUE'
+    ? evaluateTreasuryOutflow(treasuryGlCode, round2(Number(v.amountBase || amt)), `سند الصرف ${v.voucherNo}`)
+    : null;
 
   const dims = {
     employeeId: v.employeeId || undefined,
@@ -560,10 +597,10 @@ export function postTreasuryVoucher(id: string): any {
     tableName: 'treasury_vouchers',
     entityId: v.id,
     newValues: { voucherNo: v.voucherNo, amount: v.amountTx, employeeName: v.employeeName, journalEntryNo: je.entryNo },
-    reason: `ترحيل ${v.voucherType === 'RECEIPT' ? 'سند قبض' : 'سند صرف'} ${v.voucherNo} بقيمة ${v.amountTx} ${v.currencyCode}`,
+    reason: `ترحيل ${v.voucherType === 'RECEIPT' ? 'سند قبض' : 'سند صرف'} ${v.voucherNo} بقيمة ${v.amountTx} ${v.currencyCode}${overdraftWarning ? ` — تنبيه: ${overdraftWarning}` : ''}`,
   });
 
-  return saved;
+  return overdraftWarning ? { ...saved, warnings: [overdraftWarning] } : saved;
 }
 
 export function updateTreasuryVoucher(id: string, body: any): any {
@@ -1156,6 +1193,24 @@ export function reconcileBankAccount(body: any): any {
 
   const bankCharges = round2(Number(body?.bankCharges || 0));
   const statementBalance = round2(Number(body?.statementBalance || 0));
+  if (!Number.isFinite(Number(body?.statementBalance ?? 0))) throw new Error('رصيد كشف البنك غير صالح');
+  if (bankCharges < 0) throw new Error('عمولات البنك لا يمكن أن تكون سالبة');
+
+  // Guard against re-clearing: a statement line may be cleared by one reconciliation only, and only lines
+  // that really belong to this bank's GL account can be cleared.
+  const requestedClear: string[] = Array.isArray(body?.clearedLineIds) ? body.clearedLineIds.map(String) : [];
+  if (new Set(requestedClear).size !== requestedClear.length) throw new Error('قائمة الحركات المسوّاة تحتوي حركة مكررة');
+  if (requestedClear.length > 0) {
+    const cand = getBankReconciliationCandidates(ba.id);
+    const known = new Map<string, any>(cand.items.map((i: any) => [String(i.lineId), i]));
+    const unknown = requestedClear.filter((id) => !known.has(id));
+    if (unknown.length > 0) throw new Error(`الحركات التالية ليست من حركات هذا الحساب البنكي: ${unknown.slice(0, 3).join('، ')}`);
+    const already = requestedClear.filter((id) => known.get(id)?.reconciled);
+    if (already.length > 0) {
+      const nos = already.slice(0, 3).map((id) => known.get(id)?.entryNo || id).join('، ');
+      throw new Error(`لا يمكن تسوية حركات سبقت تسويتها (${already.length}): ${nos}`);
+    }
+  }
   let adjJe: any = null;
 
   if (bankCharges > 0) {

@@ -1382,6 +1382,7 @@ function AddNewBankAccountModal({
   const [glAccountId, setGlAccountId] = useState(editingAccount?.glAccountId ?? glAccounts[0]?.id ?? '');
   const [openingBalance, setOpeningBalance] = useState('0');
   const [isActive, setIsActive] = useState(editingAccount ? editingAccount.isActive : true);
+  const [blockOverdraft, setBlockOverdraft] = useState(Boolean((editingAccount as any)?.blockOverdraft));
 
   const persistDraft = (patch: Record<string, any>) => {
     if (isEdit) return;
@@ -1401,6 +1402,7 @@ function AddNewBankAccountModal({
           accountNumber: accountNumber.trim() || null,
           iban: iban.trim() || null,
           isActive,
+          blockOverdraft,
         });
       }
       return api.post('/treasury/accounts', {
@@ -1415,6 +1417,7 @@ function AddNewBankAccountModal({
         glAccountId: autoCreateGlAccount ? undefined : glAccountId,
         openingBalance: Number(openingBalance || 0),
         isActive: true,
+        blockOverdraft,
       });
     },
     onSuccess: () => {
@@ -1535,6 +1538,10 @@ function AddNewBankAccountModal({
               />
             </Field>
           )}
+          <label className="flex items-center gap-2 text-sm font-bold cursor-pointer rounded-xl border border-amber-200 bg-amber-50/60 px-3 py-2 dark:border-amber-800/60 dark:bg-amber-950/20">
+            <input type="checkbox" checked={blockOverdraft} onChange={(e) => setBlockOverdraft(e.target.checked)} />
+            منع السحب على المكشوف (رفض أي صرف يجعل الرصيد سالباً؛ وإلا يظهر تنبيه فقط)
+          </label>
         </FormSection>
 
         {!isEdit && (

@@ -1,5 +1,7 @@
 import { getStoredCompany } from './storage-company';
 import { deleteEntityItem, getEntityList, nextDocNo, runLocalAtomicTx, saveEntityItem, uid } from './local-store';
+import { assertAssetAmounts, assertExchangeRateInput, assertHeaderTotals, assertInvoiceLineNumbers, assertNotBeforeDocument } from './doc-validation';
+import { evaluateTreasuryOutflow } from './treasury-engine';
 import {
   assertPeriodOpen,
   computeAssignmentEconomics,
@@ -389,6 +391,7 @@ function enrichInvoiceLines(rawLines: any[]): {
     const disc = round2(gross * (dPct / 100));
     const net = round2(gross - disc);
     const vatR = Number(l.vatRate ?? 15);
+    assertInvoiceLineNumbers({ quantity: qty, unitPrice: price, discountPct: dPct, vatRate: vatR }, idx + 1);
     const vat = round2(net * (vatR / 100));
     const tot = round2(net + vat);
     subtotal = round2(subtotal + net);
@@ -546,6 +549,8 @@ export function createSalesInvoice(body: any): any {
         vatAmount: Number(body.vatAmount || 0),
         totalAmount: Number(body.totalAmount || 0),
       };
+  if (!(Array.isArray(body.lines) && body.lines.length > 0)) assertHeaderTotals(calc.subtotal, calc.vatAmount, calc.totalAmount);
+  assertExchangeRateInput(body.exchangeRate);
 
   const headerVatRate = deriveHeaderVatRate(calc);
 
@@ -827,6 +832,7 @@ export function recordSalesInvoicePayment(invId: string, body: any): any {
   if (amount > remaining + 0.05) throw new Error(`المبلغ المدخل (${amount}) يتجاوز المتبقي من الفاتورة (${remaining})`);
 
   const paymentDate = (body?.paymentDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  assertNotBeforeDocument(paymentDate, inv.issueDate, `الفاتورة ${inv.invoiceNo}`);
   assertPeriodOpen(paymentDate, `تحصيل دفعة الفاتورة ${inv.invoiceNo}`);
 
   const bankGlCode = resolveBankGlCode(body?.bankAccountId, '10201');
@@ -1121,8 +1127,15 @@ export function autoGenerateSalesInvoicesFromAssignments(body: any): any {
   const employees = getEntityList<any>('employees', []);
   const revenueLines = getEntityList<any>('revenue_lines', []);
   const servicePrices = getEntityList<any>('service_prices', []);
-  const issueDate = (body?.issueDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  let issueDate = (body?.issueDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
   const period = resolvePeriodByIdOrDate(body?.fiscalPeriodId, issueDate);
+  // An invoice generated for a specific period must be dated inside that period (not "today" of another month).
+  if (!body?.issueDate && body?.fiscalPeriodId && period?.startDate && period?.endDate) {
+    const s = String(period.startDate).slice(0, 10);
+    const e = String(period.endDate).slice(0, 10);
+    if (issueDate > e) issueDate = e;
+    else if (issueDate < s) issueDate = s;
+  }
 
   let targetProjects = allProjects;
   if (body?.projectId) {
@@ -1287,6 +1300,7 @@ export function createPurchaseInvoiceItem(body: any): any {
   const period = resolvePeriodByIdOrDate(body.fiscalPeriodId, issueDate);
   const existingPurchases = getEntityList<any>('purchase_invoices', []);
   assertVendorInvoiceNoUnique(existingPurchases, body.vendorId, body.vendorInvoiceNo, undefined);
+  assertExchangeRateInput(body.exchangeRate);
   const pPrefix = `PINV-${issueDate.slice(0, 4)}-`;
   const purchaseInvoiceNo = body.invoiceNo || nextDocNo(`PINV:${issueDate.slice(0, 4)}`, pPrefix, existingPurchases.map((i) => i.invoiceNo));
   let st = 0;
@@ -1297,6 +1311,7 @@ export function createPurchaseInvoiceItem(body: any): any {
     const disc = Number(l.discountAmount ?? 0);
     const net = Math.max(0, round2(round2(qty * price) - round2(disc)));
     const vatR = Number(l.vatRate ?? 15);
+    assertInvoiceLineNumbers({ quantity: qty, unitPrice: price, discountAmount: disc, vatRate: vatR }, idx + 1);
     const vat = round2(net * (vatR / 100));
     const acc = accounts.find((a) => a.id === l.expenseAccountId || a.code === l.expenseAccountId);
     st = round2(st + net);
@@ -1465,9 +1480,11 @@ export function payPurchaseInvoiceItem(invId: string, body: any): any {
   if (amount > remaining + 0.05) throw new Error(`مبلغ السداد (${amount}) يتجاوز المتبقي (${remaining})`);
 
   const paymentDate = (body?.paymentDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  assertNotBeforeDocument(paymentDate, inv.issueDate, `فاتورة المشتريات ${inv.invoiceNo}`);
   assertPeriodOpen(paymentDate, `سداد فاتورة المشتريات ${inv.invoiceNo}`);
 
   const bankGlCode = resolveBankGlCode(body?.bankAccountId, '10201');
+  const overdraftWarning = evaluateTreasuryOutflow(bankGlCode, round2(amount * (Number(inv.exchangeRate) > 0 ? Number(inv.exchangeRate) : 1)), `سداد فاتورة المشتريات ${inv.invoiceNo}`);
   const projects = getEntityList<any>('projects', []);
   const prj = inv.projectId ? projects.find((x) => x.id === inv.projectId || x.code === inv.projectId) : null;
   const pDim = {
@@ -1515,10 +1532,10 @@ export function payPurchaseInvoiceItem(invId: string, body: any): any {
     tableName: 'purchase_invoices',
     entityId: inv.id,
     newValues: { paidAmount: inv.paidAmount, paymentStatus: inv.paymentStatus, journalEntryNo: je.entryNo },
-    reason: `سداد مبلغ ${amount.toFixed(2)} لفاتورة المشتريات ${inv.invoiceNo}`,
+    reason: `سداد مبلغ ${amount.toFixed(2)} لفاتورة المشتريات ${inv.invoiceNo}${overdraftWarning ? ` — تنبيه: ${overdraftWarning}` : ''}`,
   });
 
-  return { ...inv, payment: payRecord, success: true };
+  return { ...inv, payment: payRecord, success: true, ...(overdraftWarning ? { warnings: [overdraftWarning] } : {}) };
 }
 
 export function updatePurchaseInvoiceItem(invId: string, body: any): any {
@@ -1567,6 +1584,7 @@ export function updatePurchaseInvoiceItem(invId: string, body: any): any {
       const disc = Number(l.discountAmount ?? 0);
       const net = Math.max(0, round2(round2(qty * price) - round2(disc)));
       const vatR = Number(l.vatRate ?? 15);
+      assertInvoiceLineNumbers({ quantity: qty, unitPrice: price, discountAmount: disc, vatRate: vatR }, idx + 1);
       const vat = round2(net * (vatR / 100));
       const acc = accounts.find((a) => a.id === l.expenseAccountId || a.code === l.expenseAccountId);
       st = round2(st + net);
@@ -1848,6 +1866,7 @@ export function createAssetItem(body: any): any {
   const costBase = round2(acqCost * effectiveFx);
   const residualValueBase = round2(Number(body.residualValueBase || 0));
   const usefulLifeMonths = Number(body.usefulLifeMonths || cat?.defaultUsefulLifeMonths || 36);
+  assertAssetAmounts(costBase, residualValueBase, usefulLifeMonths, body.exchangeRate);
 
   const asset = {
     id: body.id || uid('ast'),

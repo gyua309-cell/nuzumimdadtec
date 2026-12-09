@@ -282,6 +282,7 @@ function AddCashboxModal({
   const [treasurerEmployeeId, setTreasurerEmployeeId] = useState(editingCashbox?.treasurerEmployeeId ?? draft?.treasurerEmployeeId ?? '');
   const [branchId, setBranchId] = useState(editingCashbox?.branchId ?? draft?.branchId ?? '');
   const [openingBalance, setOpeningBalance] = useState('0');
+  const [blockOverdraft, setBlockOverdraft] = useState(Boolean(editingCashbox?.blockOverdraft));
   const [openingDate, setOpeningDate] = useState(today());
 
   const persistDraft = (patch: Record<string, any>) => {
@@ -298,6 +299,7 @@ function AddCashboxModal({
           code: code || editingCashbox.code,
           name: name.trim(),
           treasurerEmployeeId: treasurerEmployeeId || null,
+          blockOverdraft,
           branchId: branchId || null,
         });
       }
@@ -310,6 +312,7 @@ function AddCashboxModal({
         autoCreateGlAccount,
         glAccountId: autoCreateGlAccount ? undefined : glAccountId,
         treasurerEmployeeId: treasurerEmployeeId || undefined,
+        blockOverdraft,
         branchId: branchId || undefined,
         openingBalance: Number(openingBalance || 0),
         openingDate,
@@ -386,6 +389,10 @@ function AddCashboxModal({
               options={branches.map((b) => ({ value: b.id, label: b.nameAr }))}
             />
           </Field>
+          <label className="flex items-center gap-2 text-sm font-bold cursor-pointer rounded-xl border border-amber-200 bg-amber-50/60 px-3 py-2 dark:border-amber-800/60 dark:bg-amber-950/20">
+            <input type="checkbox" checked={blockOverdraft} onChange={(e) => setBlockOverdraft(e.target.checked)} />
+            منع الصرف إذا كان الرصيد غير كافٍ (وإلا يظهر تنبيه فقط)
+          </label>
         </FormSection>
 
         {!isEdit && (

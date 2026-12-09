@@ -167,6 +167,10 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
     const fallback = getDemoFallback(fullPath, method, body);
     if (fallback !== undefined) {
       maybeNotifyMutation(method, fullPath);
+      const warnings = (fallback as any)?.warnings;
+      if (method !== 'GET' && Array.isArray(warnings) && warnings.length > 0 && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('idham:warning', { detail: { warnings } }));
+      }
       return fallback as T;
     }
     return undefined;
