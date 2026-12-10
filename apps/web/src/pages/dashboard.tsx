@@ -92,6 +92,7 @@ export function DashboardPage() {
   const ytd = useQuery({ queryKey: ['is', yearStart(), today()], queryFn: () => api.get<any>('/ledger/income-statement', { from: yearStart(), to: today() }) });
   const month = useQuery({ queryKey: ['tb', monthStart(), today(), 'FINANCIAL'], queryFn: () => api.get<any>('/ledger/trial-balance', { from: monthStart(), to: today(), ledger: 'FINANCIAL' }) });
   const bs = useQuery({ queryKey: ['bs', today()], queryFn: () => api.get<any>('/ledger/balance-sheet', { asOf: today() }) });
+  const glSettings = useQuery({ queryKey: ['accounting-settings'], queryFn: () => api.get<any>('/accounting-settings') });
   const emps = useQuery({ queryKey: ['employees', 'count'], queryFn: () => api.get<any>('/employees', { pageSize: 50 }) });
   const prjs = useQuery({ queryKey: ['projects', 'count'], queryFn: () => api.get<any>('/projects', { pageSize: 50 }) });
   const recentJournals = useQuery({ queryKey: ['journals', 'recent'], queryFn: () => api.get<any>('/journal-entries', { pageSize: 5 }) });
@@ -430,7 +431,8 @@ export function DashboardPage() {
   const workingCapitalOption = useMemo(() => {
     const cash = totalAssets;
     const ar = Number(allocSummary?.totalRevenue || 0);
-    const ap = Number(bs.data?.liabilities?.lines?.find((l: any) => l.code === '20101')?.amount || 0);
+    const apCode = glSettings.data?.apCode || '20101';
+    const ap = Number(bs.data?.liabilities?.lines?.find((l: any) => l.code === apCode)?.amount || 0);
     const netWorkingCapital = cash + ar - ap;
 
     return {
@@ -475,7 +477,7 @@ export function DashboardPage() {
         },
       ],
     };
-  }, [totalAssets, allocSummary, bs.data, base, axisLabelColor, axisLineColor, splitLineColor]);
+  }, [totalAssets, allocSummary, bs.data, glSettings.data, base, axisLabelColor, axisLineColor, splitLineColor]);
 
   // Weekly Growth Curve (100% Honest — Zero fake 45k fallback when revenue is 0)
   const weeklyGrowthOption = useMemo(() => {

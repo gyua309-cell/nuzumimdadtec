@@ -17,12 +17,16 @@ export interface AccountingDefaults {
   revenueCode: string;
   arCode: string;
   vatOutputCode: string;
+  apCode: string;
+  vatInputCode: string;
 }
 
 export const FACTORY_ACCOUNTING_DEFAULTS: AccountingDefaults = {
   revenueCode: '40101',
   arCode: '10301',
   vatOutputCode: '20201',
+  apCode: '20101',
+  vatInputCode: '1250',
 };
 
 export function getAccountingDefaults(): AccountingDefaults {
@@ -31,6 +35,8 @@ export function getAccountingDefaults(): AccountingDefaults {
     revenueCode: String(saved.revenueCode || FACTORY_ACCOUNTING_DEFAULTS.revenueCode),
     arCode: String(saved.arCode || FACTORY_ACCOUNTING_DEFAULTS.arCode),
     vatOutputCode: String(saved.vatOutputCode || FACTORY_ACCOUNTING_DEFAULTS.vatOutputCode),
+    apCode: String(saved.apCode || FACTORY_ACCOUNTING_DEFAULTS.apCode),
+    vatInputCode: String(saved.vatInputCode || FACTORY_ACCOUNTING_DEFAULTS.vatInputCode),
   };
 }
 
@@ -38,6 +44,8 @@ const ROLE_RULES: Record<keyof AccountingDefaults, { label: string; classRe: Reg
   revenueCode: { label: 'حساب الإيراد الافتراضي', classRe: /REVENUE|INCOME/i, classLabel: 'إيرادات' },
   arCode: { label: 'حساب العملاء (الذمم المدينة)', classRe: /^ASSET/i, classLabel: 'أصول' },
   vatOutputCode: { label: 'حساب ضريبة المخرجات', classRe: /LIABILITY/i, classLabel: 'خصوم' },
+  apCode: { label: 'حساب الموردين (الذمم الدائنة)', classRe: /LIABILITY/i, classLabel: 'خصوم' },
+  vatInputCode: { label: 'حساب ضريبة المدخلات', classRe: /^ASSET/i, classLabel: 'أصول' },
 };
 
 /** Validates and saves the defaults. Accepts account code or id for every field. */
@@ -58,7 +66,8 @@ export function saveAccountingDefaults(body: any): AccountingDefaults & { id: st
     }
     next[field] = acc.code;
   }
-  if (next.arCode === next.vatOutputCode) throw new Error('حساب العملاء وحساب ضريبة المخرجات يجب أن يكونا مختلفين');
+  const linked = [next.arCode, next.vatOutputCode, next.apCode, next.vatInputCode];
+  if (new Set(linked).size !== linked.length) throw new Error('حسابات العملاء والموردين وضريبة المخرجات والمدخلات يجب أن تكون حسابات مختلفة');
   const saved = saveEntityItem('accounting_settings', { id: 'default', ...next });
   recordAudit({
     action: 'UPDATE_ACCOUNTING_DEFAULTS',

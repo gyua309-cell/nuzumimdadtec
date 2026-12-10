@@ -8,6 +8,16 @@ import { deleteEntityItem, getEntityList, nextDocNo, replaceEntityList, runLocal
 import { assertNotBeforeDocument } from './doc-validation';
 import { FACTORY_ACCOUNTING_DEFAULTS, getAccountingDefaults } from './accounting-defaults';
 
+/** Payables control account for a vendor payment: the linked purchase invoice's own account, else the current default. */
+function vendorApCode(purchaseInvoiceId?: string | null): string {
+  const d = getAccountingDefaults();
+  if (purchaseInvoiceId) {
+    const inv = getEntityList<any>('purchase_invoices', []).find((i) => i.id === purchaseInvoiceId || i.invoiceNo === purchaseInvoiceId);
+    if (inv) return inv.apAccountCode || (inv.journalEntryId ? FACTORY_ACCOUNTING_DEFAULTS.apCode : d.apCode);
+  }
+  return d.apCode;
+}
+
 /** Receivable control account for a customer receipt: the linked invoice's own account, else the current default. */
 function clientArCode(invoiceId?: string | null): string {
   const d = getAccountingDefaults();
@@ -398,7 +408,7 @@ export function createTreasuryVoucher(body: any): any {
   // Resolve counter GL account automatically or from user selection
   let fallbackCounterCode = voucherType === 'PAYMENT' ? '50401' : '40101';
   if (partyType === 'CLIENT' || body?.invoiceId) fallbackCounterCode = clientArCode(body?.invoiceId);
-  else if (partyType === 'VENDOR' || body?.purchaseInvoiceId) fallbackCounterCode = '20101';
+  else if (partyType === 'VENDOR' || body?.purchaseInvoiceId) fallbackCounterCode = vendorApCode(body?.purchaseInvoiceId);
   else if (partyType === 'EMPLOYEE') {
     if (body?.partySubType === 'LOAN' || body?.partySubType === 'LOAN_REPAYMENT') fallbackCounterCode = '10401';
     else if (body?.partySubType === 'CUSTODY' || body?.partySubType === 'CUSTODY_REFUND') fallbackCounterCode = '1320';
@@ -673,7 +683,7 @@ export function updateTreasuryVoucher(id: string, body: any): any {
 
     let fallbackCounterCode = v.voucherType === 'PAYMENT' ? '50401' : '40101';
     if (partyType === 'CLIENT' || invoiceId) fallbackCounterCode = clientArCode(invoiceId);
-    else if (partyType === 'VENDOR' || purchaseInvoiceId) fallbackCounterCode = '20101';
+    else if (partyType === 'VENDOR' || purchaseInvoiceId) fallbackCounterCode = vendorApCode(purchaseInvoiceId);
     else if (partyType === 'EMPLOYEE') {
       const pst = body?.partySubType !== undefined ? body.partySubType : v.partySubType;
       if (pst === 'LOAN' || pst === 'LOAN_REPAYMENT') fallbackCounterCode = '10401';
@@ -831,7 +841,7 @@ function createChequeInternal(body: any, postInitialJe: boolean): any {
   const cli = dims.clientId ? clients.find((c) => c.id === dims.clientId) : null;
   const vnd = body?.vendorId ? vendors.find((v) => v.id === body.vendorId) : null;
 
-  const fallbackCounter = direction === 'INCOMING' ? clientArCode(body?.invoiceId) : (body?.partyType === 'EMPLOYEE' ? '50401' : '20101');
+  const fallbackCounter = direction === 'INCOMING' ? clientArCode(body?.invoiceId) : (body?.partyType === 'EMPLOYEE' ? '50401' : vendorApCode(body?.purchaseInvoiceId));
   const counterAcc = resolveAccountByCodeOrId(body?.counterAccountCode || body?.counterAccountId, fallbackCounter);
 
   const cur = String(body?.currencyCode || bank?.currencyCode || getBaseCurrencyCode()).toUpperCase();

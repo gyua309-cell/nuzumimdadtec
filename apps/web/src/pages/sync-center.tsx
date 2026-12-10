@@ -365,6 +365,11 @@ export function SyncCenterPage() {
               <Copy className="size-3.5" /> نسخ SQL
             </button>
           </div>
+          <div className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs leading-relaxed text-rose-900 dark:border-rose-800/60 dark:bg-rose-950/30 dark:text-rose-200">
+            <b>تحذير أمني:</b> هذه السياسة مفتوحة للجميع — أي شخص يعرف رابط مشروع Supabase ومفتاح <span dir="ltr">anon</span> يستطيع قراءة بيانات الشركة وتعديلها.
+            استخدمها للتجربة ببيانات غير حقيقية فقط. المزامنة تعمل بمبدأ «آخر كاتب يفوز» على مستوى الجدول الكامل، فلا ينبغي أن يعدّل مستخدمان نفس الجدول في وقت واحد.
+            راجع دليل الربط (docs/supabase-sync-guide.md) قبل التشغيل الفعلي.
+          </div>
           <pre
             dir="ltr"
             className="max-h-72 overflow-auto rounded-xl bg-slate-950 p-3.5 font-mono text-[11px] leading-relaxed text-emerald-300"

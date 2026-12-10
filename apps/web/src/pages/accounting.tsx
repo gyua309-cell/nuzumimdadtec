@@ -1954,14 +1954,14 @@ function SalesLinkageCard() {
   const qc = useQueryClient();
   const accounts = useAccounts(true);
   const cur = useQuery({ queryKey: ['accounting-settings'], queryFn: () => api.get<any>('/accounting-settings') });
-  const [draft, setDraft] = useState<{ arCode: string; vatOutputCode: string; revenueCode: string } | null>(null);
+  const [draft, setDraft] = useState<{ arCode: string; vatOutputCode: string; revenueCode: string; apCode: string; vatInputCode: string } | null>(null);
   useEffect(() => {
-    if (cur.data && !draft) setDraft({ arCode: cur.data.arCode, vatOutputCode: cur.data.vatOutputCode, revenueCode: cur.data.revenueCode });
+    if (cur.data && !draft) setDraft({ arCode: cur.data.arCode, vatOutputCode: cur.data.vatOutputCode, revenueCode: cur.data.revenueCode, apCode: cur.data.apCode, vatInputCode: cur.data.vatInputCode });
   }, [cur.data, draft]);
   const list: any[] = Array.isArray(accounts.data) ? (accounts.data as any[]) : [];
   const optionsFor = (re: RegExp) =>
     list.filter((a) => re.test(String(a.accountClass || ''))).map((a) => ({ value: a.code, label: `${a.code} — ${a.nameAr}` }));
-  const dirty = Boolean(draft && cur.data && (draft.arCode !== cur.data.arCode || draft.vatOutputCode !== cur.data.vatOutputCode || draft.revenueCode !== cur.data.revenueCode));
+  const dirty = Boolean(draft && cur.data && (['arCode', 'vatOutputCode', 'revenueCode', 'apCode', 'vatInputCode'] as const).some((k) => draft[k] !== cur.data[k]));
   const save = useMutation({
     mutationFn: () => api.patch('/accounting-settings', draft),
     onSuccess: () => {
@@ -1975,7 +1975,7 @@ function SalesLinkageCard() {
     <div className="card mb-4 p-4">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <div className="font-bold">حسابات الربط الافتراضية للمبيعات</div>
+          <div className="font-bold">حسابات الربط الافتراضية (المبيعات والمشتريات)</div>
           <div className="text-xs text-slate-500">
             تسري على الفواتير الجديدة فقط. كل فاتورة مرحّلة تحتفظ بحساباتها، وإشعاراتها الدائنة ودفعاتها تعكس نفس الحسابات. يُنصح بالتغيير في بداية فترة مالية.
           </div>
@@ -1993,6 +1993,12 @@ function SalesLinkageCard() {
         </Field>
         <Field label="حساب الإيراد الافتراضي">
           <SearchableSelect clearable={false} options={optionsFor(/REVENUE|INCOME/i)} value={draft.revenueCode} onChange={(v) => setDraft({ ...draft, revenueCode: v || draft.revenueCode })} />
+        </Field>
+        <Field label="حساب الموردين (الذمم الدائنة)">
+          <SearchableSelect clearable={false} options={optionsFor(/LIABILITY/i)} value={draft.apCode} onChange={(v) => setDraft({ ...draft, apCode: v || draft.apCode })} />
+        </Field>
+        <Field label="حساب ضريبة المدخلات (قابلة للاسترداد)">
+          <SearchableSelect clearable={false} options={optionsFor(/^ASSET/i)} value={draft.vatInputCode} onChange={(v) => setDraft({ ...draft, vatInputCode: v || draft.vatInputCode })} />
         </Field>
       </div>
     </div>

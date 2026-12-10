@@ -1395,6 +1395,16 @@ export function createPurchaseInvoiceItem(body: any): any {
   return item;
 }
 
+/** GL accounts a purchase document posts to (snapshot on the invoice; legacy documents used the factory accounts). */
+export function purchaseGlCodes(inv: any): { ap: string; vatIn: string } {
+  const d = getAccountingDefaults();
+  const isPosted = Boolean(inv?.journalEntryId);
+  return {
+    ap: inv?.apAccountCode || (isPosted ? FACTORY_ACCOUNTING_DEFAULTS.apCode : d.apCode),
+    vatIn: inv?.vatInputAccountCode || (isPosted ? FACTORY_ACCOUNTING_DEFAULTS.vatInputCode : d.vatInputCode),
+  };
+}
+
 export function postPurchaseInvoiceItem(invId: string): any {
   const list = getEntityList<any>('purchase_invoices', []);
   const inv = list.find((i) => i.id === invId || i.invoiceNo === invId);
@@ -1417,6 +1427,9 @@ export function postPurchaseInvoiceItem(invId: string): any {
     clientId: inv.clientId || prj?.clientId || undefined,
   };
   const jeLines: Array<any> = [];
+  const glP = purchaseGlCodes(inv);
+  inv.apAccountCode = glP.ap;
+  inv.vatInputAccountCode = glP.vatIn;
 
   for (const l of Array.isArray(inv.lines) ? inv.lines : []) {
     const sub = Number(l.subtotal || 0);
@@ -1436,7 +1449,7 @@ export function postPurchaseInvoiceItem(invId: string): any {
 
   if (vat > 0) {
     jeLines.push({
-      accountCode: '1250',
+      accountCode: glP.vatIn,
       debit: vat,
       credit: 0,
       ...invDim,
@@ -1446,7 +1459,7 @@ export function postPurchaseInvoiceItem(invId: string): any {
   }
 
   jeLines.push({
-    accountCode: '20101',
+    accountCode: glP.ap,
     debit: 0,
     credit: total,
     ...invDim,
@@ -1522,7 +1535,7 @@ export function payPurchaseInvoiceItem(invId: string, body: any): any {
     reference: body?.reference || `PAY-${inv.invoiceNo}`,
     description: `سند صرف وسداد للمورد (${inv.vendorName}) — فاتورة ${inv.invoiceNo}`,
     lines: [
-      { accountCode: '20101', debit: amount, credit: 0, ...pDim, currencyCode: inv.currencyCode || 'SAR', description: `تسوية التزام المورد ${inv.vendorName}` },
+      { accountCode: purchaseGlCodes(inv).ap, debit: amount, credit: 0, ...pDim, currencyCode: inv.currencyCode || 'SAR', description: `تسوية التزام المورد ${inv.vendorName}` },
       { accountCode: bankGlCode, debit: 0, credit: amount, ...pDim, currencyCode: inv.currencyCode || 'SAR', description: `تحويل بنكي / صرف نقدي عن ${inv.invoiceNo}` },
     ],
   });
@@ -1746,7 +1759,7 @@ export function createDebitNoteAndPost(body: any): any {
   };
 
   const jeLines: any[] = [
-    { accountCode: '20101', debit: total, credit: 0, ...dDim, currencyCode: cur, description: `تخفيض استحقاق المورد ${orig.vendorName} — ${noteNo}` },
+    { accountCode: purchaseGlCodes(orig).ap, debit: total, credit: 0, ...dDim, currencyCode: cur, description: `تخفيض استحقاق المورد ${orig.vendorName} — ${noteNo}` },
   ];
   for (const l of Array.isArray(orig.lines) ? orig.lines : []) {
     const sub = Number(l.subtotal || 0);
@@ -1755,7 +1768,7 @@ export function createDebitNoteAndPost(body: any): any {
     jeLines.push({ accountCode: acc.code, debit: 0, credit: sub, ...dDim, costCenterId: l.costCenterId || dDim.costCenterId, currencyCode: cur, description: `مردود مشتريات ${noteNo}` });
   }
   if (vat > 0) {
-    jeLines.push({ accountCode: '1250', debit: 0, credit: vat, ...dDim, currencyCode: cur, description: `عكس ضريبة مدخلات ${noteNo}` });
+    jeLines.push({ accountCode: purchaseGlCodes(orig).vatIn, debit: 0, credit: vat, ...dDim, currencyCode: cur, description: `عكس ضريبة مدخلات ${noteNo}` });
   }
 
   const je = createAutoPostedJournalEntry({
@@ -2880,7 +2893,7 @@ export function settleCustodyExpenses(custId: string, body: any): any {
     }
     if (vatBaseSum > 0) {
       jeLines.push({
-        accountCode: '1250',
+        accountCode: getAccountingDefaults().vatInputCode,
         debit: round2(vatBaseSum),
         credit: 0,
         employeeId: c.employee_id,
@@ -3926,7 +3939,7 @@ export function settleVatReturnPeriod(body: any): any {
     lines.push({ accountCode: getAccountingDefaults().vatOutputCode, debit: outVat, credit: 0, description: `إقفال ضريبة المخرجات المحصلة للفترة ${period?.name || ''}` });
   }
   if (inVat > 0) {
-    lines.push({ accountCode: '1250', debit: 0, credit: inVat, description: `خصم ضريبة المدخلات القابلة للاسترداد للفترة ${period?.name || ''}` });
+    lines.push({ accountCode: getAccountingDefaults().vatInputCode, debit: 0, credit: inVat, description: `خصم ضريبة المدخلات القابلة للاسترداد للفترة ${period?.name || ''}` });
   }
   if (netVat > 0) {
     lines.push({
@@ -3937,7 +3950,7 @@ export function settleVatReturnPeriod(body: any): any {
     });
   } else if (netVat < 0) {
     lines.push({
-      accountCode: '1250',
+      accountCode: getAccountingDefaults().vatInputCode,
       debit: Math.abs(netVat),
       credit: 0,
       description: `رصيد ضريبي مدين مرحّل للاسترداد من ZATCA (${refNo})`,
