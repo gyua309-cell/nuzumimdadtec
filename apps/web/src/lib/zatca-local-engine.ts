@@ -9,7 +9,7 @@
 import { getEntityList, nextDocNo, saveEntityItem, uid } from './local-store';
 import { getStoredCompany } from './storage-company';
 import { createAutoPostedJournalEntry, recordAudit, sha256Hex } from './fallback-engine';
-import { attachZatcaArtifacts, buildZatcaUblXml, decodeZatcaTlv, postSalesInvoice } from './cycle-engine';
+import { attachZatcaArtifacts, buildZatcaUblXml, decodeZatcaTlv, invoiceGlCodes, postSalesInvoice } from './cycle-engine';
 
 const SETTINGS_KEY = 'idham_prod_zatca_settings_v2';
 const DEVICES_KEY = 'zatca_egs_devices';
@@ -846,9 +846,9 @@ export function createSalesDebitNoteLocal(body: any): any {
       sourceType: 'DEBIT_NOTE',
       postingEvent: 'SAL.DEBIT_NOTE',
       lines: [
-        { accountCode: '10301', description: `ذمم عملاء - ${dbn.invoiceNo}`, debit: totalAmount, credit: 0 },
+        { accountCode: invoiceGlCodes(orig).ar, description: `ذمم عملاء - ${dbn.invoiceNo}`, debit: totalAmount, credit: 0 },
         { accountCode: '40101', description: `إضافات إيرادات - ${dbn.invoiceNo}`, debit: 0, credit: subtotal },
-        ...(vatAmount > 0 ? [{ accountCode: '20201', description: `ضريبة القيمة المضافة - ${dbn.invoiceNo}`, debit: 0, credit: vatAmount }] : []),
+        ...(vatAmount > 0 ? [{ accountCode: invoiceGlCodes(orig).vat, description: `ضريبة القيمة المضافة - ${dbn.invoiceNo}`, debit: 0, credit: vatAmount }] : []),
       ],
     });
     const posted = { ...dbn, status: 'POSTED', journalEntryId: je.id, journalEntryNo: je.entryNo };

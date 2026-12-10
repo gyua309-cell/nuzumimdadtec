@@ -1948,6 +1948,57 @@ export function JournalDetailPage() {
 // ------------------------------------------------------------------ posting rules
 interface RuleLineForm { lineNo: number; side: 'DEBIT' | 'CREDIT'; accountSource: string; accountId: string; amountKey: string; dimensionPolicy: string; descriptionTemplate: string }
 
+/** Configurable GL linkage for the sales cycle (customers / output VAT / default revenue). */
+function SalesLinkageCard() {
+  const toast = useToast();
+  const qc = useQueryClient();
+  const accounts = useAccounts(true);
+  const cur = useQuery({ queryKey: ['accounting-settings'], queryFn: () => api.get<any>('/accounting-settings') });
+  const [draft, setDraft] = useState<{ arCode: string; vatOutputCode: string; revenueCode: string } | null>(null);
+  useEffect(() => {
+    if (cur.data && !draft) setDraft({ arCode: cur.data.arCode, vatOutputCode: cur.data.vatOutputCode, revenueCode: cur.data.revenueCode });
+  }, [cur.data, draft]);
+  const list: any[] = Array.isArray(accounts.data) ? (accounts.data as any[]) : [];
+  const optionsFor = (re: RegExp) =>
+    list.filter((a) => re.test(String(a.accountClass || ''))).map((a) => ({ value: a.code, label: `${a.code} — ${a.nameAr}` }));
+  const dirty = Boolean(draft && cur.data && (draft.arCode !== cur.data.arCode || draft.vatOutputCode !== cur.data.vatOutputCode || draft.revenueCode !== cur.data.revenueCode));
+  const save = useMutation({
+    mutationFn: () => api.patch('/accounting-settings', draft),
+    onSuccess: () => {
+      toast.success('تم حفظ حسابات الربط — تسري على المستندات الجديدة');
+      qc.invalidateQueries({ queryKey: ['accounting-settings'] });
+    },
+    onError: (e) => toast.error(e),
+  });
+  if (cur.isLoading || !draft) return null;
+  return (
+    <div className="card mb-4 p-4">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="font-bold">حسابات الربط الافتراضية للمبيعات</div>
+          <div className="text-xs text-slate-500">
+            تسري على الفواتير الجديدة فقط. كل فاتورة مرحّلة تحتفظ بحساباتها، وإشعاراتها الدائنة ودفعاتها تعكس نفس الحسابات. يُنصح بالتغيير في بداية فترة مالية.
+          </div>
+        </div>
+        <button className="btn-primary" disabled={!dirty || save.isPending} onClick={() => save.mutate()}>
+          {save.isPending ? 'جارٍ الحفظ…' : 'حفظ حسابات الربط'}
+        </button>
+      </div>
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <Field label="حساب العملاء (الذمم المدينة)">
+          <SearchableSelect clearable={false} options={optionsFor(/^ASSET/i)} value={draft.arCode} onChange={(v) => setDraft({ ...draft, arCode: v || draft.arCode })} />
+        </Field>
+        <Field label="حساب ضريبة المخرجات (VAT)">
+          <SearchableSelect clearable={false} options={optionsFor(/LIABILITY/i)} value={draft.vatOutputCode} onChange={(v) => setDraft({ ...draft, vatOutputCode: v || draft.vatOutputCode })} />
+        </Field>
+        <Field label="حساب الإيراد الافتراضي">
+          <SearchableSelect clearable={false} options={optionsFor(/REVENUE|INCOME/i)} value={draft.revenueCode} onChange={(v) => setDraft({ ...draft, revenueCode: v || draft.revenueCode })} />
+        </Field>
+      </div>
+    </div>
+  );
+}
+
 export function PostingRulesPage() {
   const toast = useToast();
   const qc = useQueryClient();
@@ -2008,6 +2059,7 @@ export function PostingRulesPage() {
           </div>
         }
       />
+      <SalesLinkageCard />
       <div className="card overflow-hidden">
         <table className="table">
           <thead><tr><th>الحدث</th><th>الوصف</th><th>القواعد المعرفة</th><th /></tr></thead>

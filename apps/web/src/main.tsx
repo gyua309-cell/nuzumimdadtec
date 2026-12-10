@@ -10,6 +10,8 @@ import { ErrorBoundary, Loading, ToastProvider } from './components/ui';
 
 import { installChunkErrorRecovery, lazyWithRetry } from './lib/chunk-recovery';
 import { initRealtimeSyncEngine, registerRealtimeBridge } from './lib/realtime-sync';
+import { bootEntityStore } from './lib/entity-kv';
+import { runStartupHousekeeping } from './lib/local-store';
 
 installChunkErrorRecovery();
 registerRealtimeBridge({
@@ -18,7 +20,6 @@ registerRealtimeBridge({
   isDemoFallbackEnabled,
   env: (import.meta as any).env || {},
 });
-initRealtimeSyncEngine();
 
 const lazyNamed = <T extends Record<string, any>>(loader: () => Promise<T>, name: keyof T) =>
   lazyWithRetry(loader, name);
@@ -289,6 +290,14 @@ function ChangePasswordInline() {
   return <div className="-m-5"><ChangePasswordPage /></div>;
 }
 
+// Hydrate the IndexedDB-backed entity store BEFORE the first render so every page sees the saved data.
+void bootEntityStore()
+  .catch(() => undefined)
+  .then(() => {
+    runStartupHousekeeping();
+    initRealtimeSyncEngine();
+  })
+  .then(() =>
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
@@ -303,4 +312,5 @@ createRoot(document.getElementById('root')!).render(
       </HashRouter>
     </QueryClientProvider>
   </StrictMode>,
-);
+),
+  );

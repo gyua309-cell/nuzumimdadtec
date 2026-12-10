@@ -1,5 +1,5 @@
 import { getStoredCompany, saveStoredCompany } from './storage-company';
-import { getEntityList, saveEntityItem, deleteEntityItem, replaceEntityList, nextDocNo, uid } from './local-store';
+import { getEntityList, saveEntityItem, deleteEntityItem, replaceEntityList, nextDocNo, uid, runInOperationScope } from './local-store';
 import {
   sha256Hex,
   recordAudit,
@@ -111,7 +111,9 @@ import {
   executeInterBankTransfer,
   payPayrollRunFromBank,
   postEosbSettlementJournal,
+  invoiceGlCodes,
 } from './cycle-engine';
+import { getAccountingDefaults, saveAccountingDefaults } from './accounting-defaults';
 import {
   batchTransmitZatcaLocal,
   createSalesDebitNoteLocal,
@@ -454,11 +456,18 @@ function cascadeDeleteEmployee(delEmp: any): void {
         totalAmountBase: totBase.toFixed(2),
       });
       if (linkedInvJe && Array.isArray(linkedInvJe.lines) && Number(inv.paidAmount || 0) === 0 && totalAmount > 0) {
+        const glc = invoiceGlCodes(inv);
+        const revLines = linkedInvJe.lines.filter((l: any) => jeLineCr(l) > 0 && String(l.accountCode || '') !== glc.vat && String(l.accountCode || '') !== glc.ar);
+        const oldRevTotal = round2Val(revLines.reduce((s: number, l: any) => s + jeLineCr(l), 0));
         const nextJeLines = linkedInvJe.lines.map((l: any) => {
           const code = String(l.accountCode || '');
-          if (code === '10301' && jeLineDr(l) > 0) return withUpdatedJeLineAmounts(l, totBase, 0);
-          if (code === '40101' && jeLineCr(l) > 0) return withUpdatedJeLineAmounts(l, 0, subBase);
-          if (code === '20201' && jeLineCr(l) > 0) return withUpdatedJeLineAmounts(l, 0, vatBase);
+          if (code === glc.ar && jeLineDr(l) > 0) return withUpdatedJeLineAmounts(l, totBase, 0);
+          if (code === glc.vat && jeLineCr(l) > 0) return withUpdatedJeLineAmounts(l, 0, vatBase);
+          if (jeLineCr(l) > 0 && revLines.includes(l)) {
+            // revenue line(s): a single account takes the full net amount, several are scaled proportionally
+            const share = oldRevTotal > 0 ? jeLineCr(l) / oldRevTotal : 1;
+            return withUpdatedJeLineAmounts(l, 0, round2Val(subBase * share));
+          }
           return l;
         });
         const updatedInvJe = finalizeBalancedJe(linkedInvJe, nextJeLines);
@@ -984,7 +993,12 @@ export const defaultClients = [
   },
 ];
 
+/** Public entry point: one call = one operation scope (each collection parsed once, written once). */
 export function getDemoFallback(path: string, method = 'GET', body?: any): any {
+  return runInOperationScope(() => getDemoFallbackUnscoped(path, method, body));
+}
+
+function getDemoFallbackUnscoped(path: string, method = 'GET', body?: any): any {
   ensureOrphanDomainSanitized();
   // Handle mutations (POST/PATCH/PUT/DELETE) for all entities
   const recomputeEmployeeOverAllocation = (targetEmpIdOrCode?: string) => {
@@ -1025,7 +1039,7 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
       return a;
     });
     if (changed) {
-      localStorage.setItem('idham_prod_assignments', JSON.stringify(updated));
+      replaceEntityList('assignments', updated);
     }
   };
 
@@ -3136,6 +3150,10 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
     }
 
     // --- ZATCA Phase 2 Operations ---
+    if (cleanActionPath === '/accounting-settings' && (method === 'PUT' || method === 'PATCH' || method === 'POST')) {
+      return { ...saveAccountingDefaults(body), success: true };
+    }
+
     if (cleanActionPath === '/zatca/settings' && (method === 'PUT' || method === 'PATCH')) {
       return updateZatcaSettingsV2(body);
     }
@@ -5479,6 +5497,10 @@ export function getDemoFallback(path: string, method = 'GET', body?: any): any {
 
   if (path.includes('/currencies') || path.includes('/company-currencies')) {
     return makeList(getEntityList('currencies', defaultCurrenciesList));
+  }
+
+  if (path.split('?')[0].replace(/\/$/, '').endsWith('/accounting-settings')) {
+    return getAccountingDefaults();
   }
 
   if (path.includes('/exchange-rates')) {

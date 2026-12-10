@@ -5,6 +5,7 @@
  */
 
 import { notifyRealtimeEntityWrite } from './realtime-sync';
+import { isEntityStoreReady, kvGetItem, kvKeys, kvRemoveItem, kvSetItem } from './entity-kv';
 
 const STORAGE_PREFIX = 'idham_prod_';
 let _uidCounter = 1;
@@ -86,10 +87,12 @@ export function getEntityList<T = any>(entityKey: string, initialDefaults: any =
         : (BUILTIN_DEFAULTS[entityKey] || []);
 
   if (typeof window === 'undefined') return fallback;
+  const scoped = _scope.depth > 0 ? _scope.cache.get(entityKey) : undefined;
+  if (scoped) return scoped.list.slice() as T[];
   try {
-    const raw = localStorage.getItem(`${STORAGE_PREFIX}${entityKey}`);
+    const raw = kvGetItem(`${STORAGE_PREFIX}${entityKey}`);
     if (!raw) {
-      localStorage.setItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(fallback));
+      kvSetItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(fallback));
       return fallback;
     }
     let parsed = JSON.parse(raw);
@@ -103,13 +106,74 @@ export function getEntityList<T = any>(entityKey: string, initialDefaults: any =
             else merged.push(p);
           }
         }
-        localStorage.setItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(merged));
+        kvSetItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(merged));
         parsed = merged;
       }
+    }
+    if (_scope.depth > 0 && Array.isArray(parsed)) {
+      _scope.cache.set(entityKey, { list: parsed, dirty: false });
+      return parsed.slice() as T[];
     }
     return parsed;
   } catch {
     return fallback;
+  }
+}
+
+/**
+ * Operation scope. Inside one engine call (one `getDemoFallback`) every collection is parsed from storage at
+ * most once and written back at most once:
+ *  - reads return a fresh shallow copy of the array (callers can sort/push freely), records are shared;
+ *  - saves update the in-memory copy and are serialized once when the call ends (or right before a
+ *    local transaction starts), instead of re-stringifying the whole collection for every save;
+ *  - the cache never outlives the call, so an aborted call can never leave phantom data behind.
+ */
+const _scope = { depth: 0, seq: 0, cache: new Map<string, { list: any[]; dirty: boolean }>() };
+const _versions = new Map<string, number>();
+
+/** Monotonic write counter per collection (lets derived-data memoization know when to recompute). */
+export function getEntityVersion(entityKey: string): number {
+  return _versions.get(entityKey) || 0;
+}
+export function isInOperationScope(): boolean {
+  return _scope.depth > 0;
+}
+/** Identifier of the current outermost operation (changes for every operation). */
+export function getOperationScopeId(): number {
+  return _scope.seq;
+}
+
+function persistList(entityKey: string, list: any[]): void {
+  _versions.set(entityKey, (_versions.get(entityKey) || 0) + 1);
+  if (_scope.depth > 0) {
+    _scope.cache.set(entityKey, { list, dirty: true });
+    return;
+  }
+  kvSetItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(list));
+}
+
+export function flushOperationScope(): void {
+  for (const [key, c] of _scope.cache) {
+    if (c.dirty) {
+      kvSetItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(c.list));
+      c.dirty = false;
+    }
+  }
+}
+
+export function runInOperationScope<T>(fn: () => T): T {
+  if (_scope.depth > 0) return fn();
+  _scope.depth++;
+  _scope.seq++;
+  try {
+    return fn();
+  } finally {
+    try {
+      flushOperationScope();
+    } finally {
+      _scope.cache.clear();
+      _scope.depth--;
+    }
   }
 }
 
@@ -150,10 +214,10 @@ export function saveEntityItem<T extends { id?: string }>(entityKey: string, ite
   }
 
   if (typeof window !== 'undefined') {
-    localStorage.setItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(list));
+    persistList(entityKey, list);
     window.dispatchEvent(new CustomEvent(`idham_${entityKey}_updated`, { detail: list }));
     window.dispatchEvent(new CustomEvent('idham_entity_mutation', { detail: { entityKey, item: result } }));
-    notifyRealtimeEntityWrite(entityKey, list);
+    notifyRealtimeEntityWrite(entityKey, list, { upsert: result });
   }
   return result;
 }
@@ -163,10 +227,10 @@ export function deleteEntityItem(entityKey: string, id: string): boolean {
   const next = list.filter((x) => x.id !== id);
   if (next.length !== list.length) {
     if (typeof window !== 'undefined') {
-      localStorage.setItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(next));
+      persistList(entityKey, next);
       window.dispatchEvent(new CustomEvent(`idham_${entityKey}_updated`, { detail: next }));
       window.dispatchEvent(new CustomEvent('idham_entity_mutation', { detail: { entityKey, deletedId: id } }));
-      notifyRealtimeEntityWrite(entityKey, next);
+      notifyRealtimeEntityWrite(entityKey, next, { deletedId: id });
     }
     return true;
   }
@@ -177,6 +241,8 @@ export function deleteEntityItem(entityKey: string, id: string): boolean {
  * Purges lingering demo keys while preserving company settings.
  */
 export function purgeAllMockData() {
+  flushOperationScope();
+  _scope.cache.clear();
   if (typeof window === 'undefined') return;
   const existingCompany = localStorage.getItem('idham_company_data');
   const toRemove: string[] = [];
@@ -194,16 +260,16 @@ export function purgeAllMockData() {
   // Clear any mock entity lists that had fake data
   const mockKeysToClean = ['invoices', 'assignments', 'employees', 'projects', 'clients', 'journal_entries', 'revenue_runs', 'loans', 'custodies'];
   for (const key of mockKeysToClean) {
-    const raw = localStorage.getItem(`${STORAGE_PREFIX}${key}`);
+    const raw = kvGetItem(`${STORAGE_PREFIX}${key}`);
     if (raw) {
       try {
         const parsed = JSON.parse(raw);
         // Only clear obsolete legacy demo collections from old builds that had the old hardcoded demo company
         if (Array.isArray(parsed) && parsed.some((x: any) => x.isLegacyMock === true || x.customerName === 'شركة عزم للتكنولوجيا والحلول الرقمية' || x.sellerName === 'شركة عزم للتكنولوجيا والحلول الرقمية')) {
-          localStorage.removeItem(`${STORAGE_PREFIX}${key}`);
+          kvRemoveItem(`${STORAGE_PREFIX}${key}`);
         }
       } catch {
-        localStorage.removeItem(`${STORAGE_PREFIX}${key}`);
+        kvRemoveItem(`${STORAGE_PREFIX}${key}`);
       }
     }
   }
@@ -219,10 +285,12 @@ export function purgeAllMockData() {
  * Proactively sanitizes lingering mock records injected by obsolete demo builds
  */
 export function sanitizeLegacyMockData() {
+  flushOperationScope();
+  _scope.cache.clear();
   if (typeof window === 'undefined') return;
 
   // Clean employees: ONLY remove obsolete dummy records, NEVER remove legitimate user employees
-  const rawEmps = localStorage.getItem(`${STORAGE_PREFIX}employees`);
+  const rawEmps = kvGetItem(`${STORAGE_PREFIX}employees`);
   if (rawEmps) {
     try {
       const parsed: any[] = JSON.parse(rawEmps);
@@ -230,15 +298,15 @@ export function sanitizeLegacyMockData() {
         (e) => !e.isLegacyMock && e.fullNameAr !== 'مهندس برمجيات تجريبي'
       );
       if (cleaned.length !== parsed.length) {
-        localStorage.setItem(`${STORAGE_PREFIX}employees`, JSON.stringify(cleaned));
+        kvSetItem(`${STORAGE_PREFIX}employees`, JSON.stringify(cleaned));
       }
     } catch {
-      localStorage.removeItem(`${STORAGE_PREFIX}employees`);
+      kvRemoveItem(`${STORAGE_PREFIX}employees`);
     }
   }
 
   // Clean invoices: ONLY remove obsolete dummy invoices from the old demo company
-  const rawInvs = localStorage.getItem(`${STORAGE_PREFIX}invoices`);
+  const rawInvs = kvGetItem(`${STORAGE_PREFIX}invoices`);
   if (rawInvs) {
     try {
       const parsed: any[] = JSON.parse(rawInvs);
@@ -246,10 +314,10 @@ export function sanitizeLegacyMockData() {
         (inv) => !inv.isLegacyMock && inv.customerName !== 'شركة عزم للتكنولوجيا والحلول الرقمية' && inv.sellerName !== 'شركة عزم للتكنولوجيا والحلول الرقمية'
       );
       if (cleaned.length !== parsed.length) {
-        localStorage.setItem(`${STORAGE_PREFIX}invoices`, JSON.stringify(cleaned));
+        kvSetItem(`${STORAGE_PREFIX}invoices`, JSON.stringify(cleaned));
       }
     } catch {
-      localStorage.removeItem(`${STORAGE_PREFIX}invoices`);
+      kvRemoveItem(`${STORAGE_PREFIX}invoices`);
     }
   }
 }
@@ -259,6 +327,8 @@ export function sanitizeLegacyMockData() {
  * while preserving the company registration profile and branding.
  */
 export function resetSystemToZero() {
+  flushOperationScope();
+  _scope.cache.clear();
   if (typeof window === 'undefined') return;
   const company = localStorage.getItem('idham_company_data');
   const toDelete: string[] = [];
@@ -271,6 +341,7 @@ export function resetSystemToZero() {
   for (const k of toDelete) {
     localStorage.removeItem(k);
   }
+  for (const k of kvKeys()) kvRemoveItem(k);
   localStorage.removeItem(DOC_COUNTERS_KEY);
   purgeAllMockData();
   if (company) {
@@ -287,17 +358,21 @@ export function resetSystemToZero() {
  */
 export function runLocalAtomicTx<T>(entityKeys: string[], fn: () => T): T {
   if (typeof localStorage === 'undefined') return fn();
+  // serialize pending in-scope writes first so the raw snapshots below are the true pre-transaction state
+  flushOperationScope();
   const snapshots = new Map<string, string | null>();
   const uniqueKeys = Array.from(new Set([...entityKeys, 'journal_entries', 'audit_logs']));
   for (const key of uniqueKeys) {
-    snapshots.set(key, localStorage.getItem(`${STORAGE_PREFIX}${key}`));
+    snapshots.set(key, kvGetItem(`${STORAGE_PREFIX}${key}`));
   }
   try {
     return fn();
   } catch (err) {
     for (const [key, prev] of snapshots.entries()) {
-      if (prev === null) localStorage.removeItem(`${STORAGE_PREFIX}${key}`);
-      else localStorage.setItem(`${STORAGE_PREFIX}${key}`, prev);
+      _scope.cache.delete(key); // drop in-memory edits of the aborted transaction
+      _versions.set(key, (_versions.get(key) || 0) + 1);
+      if (prev === null) kvRemoveItem(`${STORAGE_PREFIX}${key}`);
+      else kvSetItem(`${STORAGE_PREFIX}${key}`, prev);
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
         try {
           const parsed = prev ? JSON.parse(prev) : [];
@@ -315,7 +390,7 @@ export function runLocalAtomicTx<T>(entityKeys: string[], fn: () => T): T {
 export function replaceEntityList<T = any>(entityKey: string, items: T[]): T[] {
   const safeList = Array.isArray(items) ? items : [];
   if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(safeList));
+    persistList(entityKey, safeList.slice());
   }
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
     window.dispatchEvent(new CustomEvent(`idham_${entityKey}_updated`, { detail: safeList }));
@@ -329,6 +404,8 @@ export function replaceEntityList<T = any>(entityKey: string, items: T[]): T[] {
  * Exports entire system state (Company profile + all entity records) to a JSON file
  */
 export function exportAllErpData(): void {
+  flushOperationScope();
+  _scope.cache.clear();
   if (typeof window === 'undefined') return;
   const bundle: Record<string, any> = {
     exportDate: new Date().toISOString(),
@@ -336,15 +413,19 @@ export function exportAllErpData(): void {
     company: localStorage.getItem('idham_company_data') ? JSON.parse(localStorage.getItem('idham_company_data')!) : null,
     entities: {},
   };
+  // Collections live in the entity store (IndexedDB-backed); small settings keys may still sit in localStorage.
+  const exportKeys = new Set<string>(kvKeys());
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
-    if (k && k.startsWith(STORAGE_PREFIX)) {
-      const entityKey = k.replace(STORAGE_PREFIX, '');
-      try {
-        bundle.entities[entityKey] = JSON.parse(localStorage.getItem(k)!);
-      } catch {
-        bundle.entities[entityKey] = localStorage.getItem(k);
-      }
+    if (k && k.startsWith(STORAGE_PREFIX)) exportKeys.add(k);
+  }
+  for (const k of exportKeys) {
+    const entityKey = k.replace(STORAGE_PREFIX, '');
+    const raw = kvGetItem(k) ?? localStorage.getItem(k);
+    try {
+      bundle.entities[entityKey] = JSON.parse(raw as string);
+    } catch {
+      bundle.entities[entityKey] = raw;
     }
   }
   const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
@@ -360,6 +441,8 @@ export function exportAllErpData(): void {
  * Restores system state from an uploaded JSON backup file
  */
 export function importAllErpData(jsonContent: string): { success: boolean; message: string } {
+  flushOperationScope();
+  _scope.cache.clear();
   try {
     const parsed = JSON.parse(jsonContent);
     if (parsed.company) {
@@ -367,7 +450,7 @@ export function importAllErpData(jsonContent: string): { success: boolean; messa
     }
     if (parsed.entities && typeof parsed.entities === 'object') {
       for (const [key, val] of Object.entries(parsed.entities)) {
-        localStorage.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(val));
+        kvSetItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(val));
         notifyRealtimeEntityWrite(key, val);
       }
     }
@@ -378,11 +461,14 @@ export function importAllErpData(jsonContent: string): { success: boolean; messa
   }
 }
 
-// Auto-run proactive purge and mock data sanitization on startup
-if (typeof window !== 'undefined') {
+// Proactive first-run purge. In the browser it runs after the IndexedDB store has been hydrated
+// (see bootstrapEntityStore); in Node/tests the store is ready immediately so it runs at import time.
+export function runStartupHousekeeping(): void {
+  if (typeof window === 'undefined') return;
   const PURGE_KEY = 'idham_clean_prod_baseline_v8';
   if (!localStorage.getItem(PURGE_KEY)) {
     resetSystemToZero();
     localStorage.setItem(PURGE_KEY, 'true');
   }
 }
+if (typeof window !== 'undefined' && isEntityStoreReady()) runStartupHousekeeping();

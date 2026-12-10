@@ -6,6 +6,17 @@
 
 import { deleteEntityItem, getEntityList, nextDocNo, replaceEntityList, runLocalAtomicTx, saveEntityItem, uid } from './local-store';
 import { assertNotBeforeDocument } from './doc-validation';
+import { FACTORY_ACCOUNTING_DEFAULTS, getAccountingDefaults } from './accounting-defaults';
+
+/** Receivable control account for a customer receipt: the linked invoice's own account, else the current default. */
+function clientArCode(invoiceId?: string | null): string {
+  const d = getAccountingDefaults();
+  if (invoiceId) {
+    const inv = getEntityList<any>('invoices', []).find((i) => i.id === invoiceId || i.invoiceNo === invoiceId);
+    if (inv) return inv.arAccountCode || (inv.status === 'DRAFT' ? d.arCode : FACTORY_ACCOUNTING_DEFAULTS.arCode);
+  }
+  return d.arCode;
+}
 import {
   assertPeriodOpen,
   convertToBase,
@@ -386,7 +397,7 @@ export function createTreasuryVoucher(body: any): any {
 
   // Resolve counter GL account automatically or from user selection
   let fallbackCounterCode = voucherType === 'PAYMENT' ? '50401' : '40101';
-  if (partyType === 'CLIENT' || body?.invoiceId) fallbackCounterCode = '10301';
+  if (partyType === 'CLIENT' || body?.invoiceId) fallbackCounterCode = clientArCode(body?.invoiceId);
   else if (partyType === 'VENDOR' || body?.purchaseInvoiceId) fallbackCounterCode = '20101';
   else if (partyType === 'EMPLOYEE') {
     if (body?.partySubType === 'LOAN' || body?.partySubType === 'LOAN_REPAYMENT') fallbackCounterCode = '10401';
@@ -506,7 +517,7 @@ export function postTreasuryVoucher(id: string): any {
     : ensurePostingAccount('20105', 'أوراق الدفع والشيكات الصادرة المؤجلة', 'LIABILITY', 'PAYABLE', 'acc-h-2101').code;
 
   const treasuryGlCode = v.paymentMethod === 'CHEQUE' ? chequeGl : (v.treasuryGlCode || '10101');
-  const counterCode = v.counterAccountCode || (v.voucherType === 'RECEIPT' ? '10301' : '50401');
+  const counterCode = v.counterAccountCode || (v.voucherType === 'RECEIPT' ? clientArCode(v.invoiceId) : '50401');
 
   const overdraftWarning = v.voucherType === 'PAYMENT' && v.paymentMethod !== 'CHEQUE'
     ? evaluateTreasuryOutflow(treasuryGlCode, round2(Number(v.amountBase || amt)), `سند الصرف ${v.voucherNo}`)
@@ -661,7 +672,7 @@ export function updateTreasuryVoucher(id: string, body: any): any {
     const vnd = vendorId ? vendors.find((x) => x.id === vendorId) : null;
 
     let fallbackCounterCode = v.voucherType === 'PAYMENT' ? '50401' : '40101';
-    if (partyType === 'CLIENT' || invoiceId) fallbackCounterCode = '10301';
+    if (partyType === 'CLIENT' || invoiceId) fallbackCounterCode = clientArCode(invoiceId);
     else if (partyType === 'VENDOR' || purchaseInvoiceId) fallbackCounterCode = '20101';
     else if (partyType === 'EMPLOYEE') {
       const pst = body?.partySubType !== undefined ? body.partySubType : v.partySubType;
@@ -820,7 +831,7 @@ function createChequeInternal(body: any, postInitialJe: boolean): any {
   const cli = dims.clientId ? clients.find((c) => c.id === dims.clientId) : null;
   const vnd = body?.vendorId ? vendors.find((v) => v.id === body.vendorId) : null;
 
-  const fallbackCounter = direction === 'INCOMING' ? '10301' : (body?.partyType === 'EMPLOYEE' ? '50401' : '20101');
+  const fallbackCounter = direction === 'INCOMING' ? clientArCode(body?.invoiceId) : (body?.partyType === 'EMPLOYEE' ? '50401' : '20101');
   const counterAcc = resolveAccountByCodeOrId(body?.counterAccountCode || body?.counterAccountId, fallbackCounter);
 
   const cur = String(body?.currencyCode || bank?.currencyCode || getBaseCurrencyCode()).toUpperCase();

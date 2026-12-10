@@ -29,6 +29,7 @@ import {
 } from '../lib/realtime-sync';
 import { getCustomApiUrl, setCustomApiUrl, resetApiOfflineCache } from '../lib/api';
 import { Badge, PageHeader, Stat, useToast } from '../components/ui';
+import { getEntityKvStats, type EntityKvStats } from '../lib/entity-kv';
 
 const TRANSPORT_LABEL: Record<string, string> = {
   BROADCAST: 'بث فوري للتبويبات',
@@ -39,6 +40,11 @@ const TRANSPORT_LABEL: Record<string, string> = {
 };
 
 export function SyncCenterPage() {
+  const [kvStats, setKvStats] = useState<EntityKvStats>(() => getEntityKvStats());
+  useEffect(() => {
+    const t = setInterval(() => setKvStats(getEntityKvStats()), 1500);
+    return () => clearInterval(t);
+  }, []);
   const toast = useToast();
   const sync = useRealtimeSyncState();
 
@@ -137,6 +143,25 @@ export function SyncCenterPage() {
           </div>
         }
       />
+
+      {/* Live Telemetry KPIs */}
+      <div className="card flex flex-wrap items-center justify-between gap-3 p-4">
+        <div>
+          <div className="font-bold">قاعدة البيانات المحلية للمتصفح</div>
+          <div className="text-xs text-slate-500">
+            {kvStats.mode === 'INDEXEDDB'
+              ? 'التخزين الدائم: IndexedDB (سعة بمئات الميجابايت) مع نسخة فورية في الذاكرة، وكتابة خلفية مجمّعة.'
+              : 'التخزين الدائم: localStorage (سعة محدودة ~5MB) لأن IndexedDB غير متاح في هذا المتصفح/الوضع.'}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <Badge color={kvStats.mode === 'INDEXEDDB' ? 'green' : 'amber'}>{kvStats.mode === 'INDEXEDDB' ? 'IndexedDB' : 'localStorage'}</Badge>
+          <Badge color="blue">{kvStats.keys} جدول</Badge>
+          <Badge color="slate">{(kvStats.approxBytes / 1024 / 1024).toFixed(2)} MB</Badge>
+          <Badge color={kvStats.pendingWrites > 0 ? 'amber' : 'green'}>{kvStats.pendingWrites > 0 ? `${kvStats.pendingWrites} كتابة معلّقة` : 'كل التغييرات محفوظة'}</Badge>
+          {kvStats.lastError && <Badge color="red">{kvStats.lastError}</Badge>}
+        </div>
+      </div>
 
       {/* Live Telemetry KPIs */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">

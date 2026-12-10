@@ -2,6 +2,9 @@ import { getStoredCompany } from './storage-company';
 import { deleteEntityItem, getEntityList, nextDocNo, runLocalAtomicTx, saveEntityItem, uid } from './local-store';
 import { assertAssetAmounts, assertExchangeRateInput, assertHeaderTotals, assertInvoiceLineNumbers, assertNotBeforeDocument } from './doc-validation';
 import { evaluateTreasuryOutflow } from './treasury-engine';
+import { FACTORY_ACCOUNTING_DEFAULTS, getAccountingDefaults } from './accounting-defaults';
+
+export { getAccountingDefaults };
 import {
   assertPeriodOpen,
   computeAssignmentEconomics,
@@ -436,13 +439,22 @@ function enrichInvoiceLines(rawLines: any[]): {
   };
 }
 
-/** Default revenue account used for invoice lines that do not pick a specific revenue account. */
-export function getAccountingDefaults(): { revenueCode: string } {
-  const saved = getEntityList<any>('accounting_settings', []).find((x) => x.id === 'default') || {};
-  return { revenueCode: String(saved.revenueCode || '40101') };
+/**
+ * GL accounts a sales document posts to. A posted invoice keeps the accounts it was posted with
+ * (snapshot), documents posted before this setting existed used the factory accounts, and only
+ * unposted documents follow the current defaults.
+ */
+export function invoiceGlCodes(inv: any): { ar: string; vat: string } {
+  const d = getAccountingDefaults();
+  const isPosted = Boolean(inv?.journalEntryId); // legacy documents already carry their journal entry
+  return {
+    ar: inv?.arAccountCode || (isPosted ? FACTORY_ACCOUNTING_DEFAULTS.arCode : d.arCode),
+    vat: inv?.vatAccountCode || (isPosted ? FACTORY_ACCOUNTING_DEFAULTS.vatOutputCode : d.vatOutputCode),
+  };
 }
 
 function buildInvoiceJournal(inv: any, isCredit = false): any {
+  const gl = invoiceGlCodes(inv);
   const total = Number(inv.totalAmount || 0);
   const sub = Number(inv.subtotal || 0);
   const vat = Number(inv.vatAmount || 0);
@@ -485,13 +497,13 @@ function buildInvoiceJournal(inv: any, isCredit = false): any {
   const lines = isCredit
     ? [
         ...revenueLines,
-        ...(vat > 0 ? [{ accountCode: '20201', debit: vat, credit: 0, ...dim, currencyCode: cur, description: `عكس ضريبة مخرجات 15% — ${inv.invoiceNo}` }] : []),
-        { accountCode: '10301', debit: 0, credit: total, ...dim, currencyCode: cur, description: `تخفيض ذمم العميل (${inv.clientName}) — ${inv.invoiceNo}` },
+        ...(vat > 0 ? [{ accountCode: gl.vat, debit: vat, credit: 0, ...dim, currencyCode: cur, description: `عكس ضريبة مخرجات 15% — ${inv.invoiceNo}` }] : []),
+        { accountCode: gl.ar, debit: 0, credit: total, ...dim, currencyCode: cur, description: `تخفيض ذمم العميل (${inv.clientName}) — ${inv.invoiceNo}` },
       ]
     : [
-        { accountCode: '10301', debit: total, credit: 0, ...dim, currencyCode: cur, description: `استحقاق ذمم عميل (${inv.clientName}) — ${inv.invoiceNo}` },
+        { accountCode: gl.ar, debit: total, credit: 0, ...dim, currencyCode: cur, description: `استحقاق ذمم عميل (${inv.clientName}) — ${inv.invoiceNo}` },
         ...revenueLines,
-        ...(vat > 0 ? [{ accountCode: '20201', debit: 0, credit: vat, ...dim, currencyCode: cur, description: `ضريبة القيمة المضافة ZATCA — ${inv.invoiceNo}` }] : []),
+        ...(vat > 0 ? [{ accountCode: gl.vat, debit: 0, credit: vat, ...dim, currencyCode: cur, description: `ضريبة القيمة المضافة ZATCA — ${inv.invoiceNo}` }] : []),
       ];
 
   return createAutoPostedJournalEntry({
@@ -625,6 +637,10 @@ export function postSalesInvoice(invId: string): any {
   const linkedJe = existingJes.find((j) => j.id === inv.journalEntryId && j.status === 'POSTED');
 
   if (!linkedJe) {
+    // Snapshot the GL accounts used by this invoice so credit notes / payments / amendments reverse the same ones.
+    const glNow = invoiceGlCodes(inv);
+    inv.arAccountCode = glNow.ar;
+    inv.vatAccountCode = glNow.vat;
     const je = buildInvoiceJournal(inv, inv.invoiceType === 'CREDIT_NOTE');
     if (je) {
       inv.journalEntryId = je.id;
@@ -855,7 +871,7 @@ export function recordSalesInvoicePayment(invId: string, body: any): any {
     description: `سند قبض وتحصيل دفعة من العميل (${inv.clientName}) — فاتورة ${inv.invoiceNo}`,
     lines: [
       { accountCode: bankGlCode, debit: amount, credit: 0, currencyCode: inv.currencyCode || 'SAR', ...payDim, description: `إيداع بنكي / نقدي عن ${inv.invoiceNo}` },
-      { accountCode: '10301', debit: 0, credit: amount, currencyCode: inv.currencyCode || 'SAR', ...payDim, description: `سداد ذمم العميل ${inv.clientName}` },
+      { accountCode: invoiceGlCodes(inv).ar, debit: 0, credit: amount, currencyCode: inv.currencyCode || 'SAR', ...payDim, description: `سداد ذمم العميل ${inv.clientName}` },
     ],
   });
 
@@ -1078,6 +1094,9 @@ export function createCreditNoteAndPost(body: any): any {
       createdAt: new Date().toISOString(),
     };
 
+    const glCn = invoiceGlCodes(orig);
+    note.arAccountCode = glCn.ar;
+    note.vatAccountCode = glCn.vat;
     const je = buildInvoiceJournal(note, true);
     if (je) {
       note.journalEntryId = je.id;
@@ -3904,14 +3923,14 @@ export function settleVatReturnPeriod(body: any): any {
 
   const lines: Array<{ accountCode: string; debit: number; credit: number; description?: string }> = [];
   if (outVat > 0) {
-    lines.push({ accountCode: '20201', debit: outVat, credit: 0, description: `إقفال ضريبة المخرجات المحصلة للفترة ${period?.name || ''}` });
+    lines.push({ accountCode: getAccountingDefaults().vatOutputCode, debit: outVat, credit: 0, description: `إقفال ضريبة المخرجات المحصلة للفترة ${period?.name || ''}` });
   }
   if (inVat > 0) {
     lines.push({ accountCode: '1250', debit: 0, credit: inVat, description: `خصم ضريبة المدخلات القابلة للاسترداد للفترة ${period?.name || ''}` });
   }
   if (netVat > 0) {
     lines.push({
-      accountCode: payNow ? bankGl : '20201',
+      accountCode: payNow ? bankGl : getAccountingDefaults().vatOutputCode,
       debit: 0,
       credit: netVat,
       description: payNow ? `سداد صافي إقرار القيمة المضافة لهيئة الزكاة ZATCA (${refNo})` : `صافي الضريبة المستحقة للسداد (${refNo})`,

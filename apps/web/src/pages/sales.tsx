@@ -1353,7 +1353,7 @@ function CreateInvoiceModal({
                 loading={revenueAccountsQ.isLoading}
                 value={revenueAccountId}
                 onChange={setRevenueAccountId}
-                placeholder="الافتراضي من إعدادات الحسابات (40101)"
+                placeholder="الافتراضي من إعدادات الحسابات (قواعد الترحيل)"
               />
             </Field>
             {missingBuyerVat && (

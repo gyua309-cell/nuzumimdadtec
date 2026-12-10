@@ -8,6 +8,7 @@
 
 import { useEffect, useState } from 'react';
 import { getStoredCompany } from './storage-company';
+import { kvGetItem, kvKeys, kvSetItem } from './entity-kv';
 
 let _runtimeBridge: {
   getApiBaseUrl: () => string;
@@ -243,6 +244,21 @@ function openIdb(): Promise<IDBDatabase | null> {
   });
 }
 
+const _mirrorTimers = new Map<string, any>();
+/** Coalesces the durable mirror: a burst of writes to one collection produces a single IndexedDB put. */
+function scheduleMirror(entityKey: string) {
+  if (_mirrorTimers.has(entityKey)) return;
+  _mirrorTimers.set(entityKey, setTimeout(() => {
+    _mirrorTimers.delete(entityKey);
+    try {
+      const raw = kvGetItem(`${STORAGE_PREFIX}${entityKey}`);
+      if (raw) void mirrorToIndexedDb(entityKey, JSON.parse(raw));
+    } catch {
+      // ignore
+    }
+  }, 1500));
+}
+
 async function mirrorToIndexedDb(entityKey: string, payload: any) {
   const db = await openIdb();
   if (!db) return;
@@ -283,15 +299,18 @@ export async function listIndexedDbStats(): Promise<Array<{ entityKey: string; c
 export function getAllLocalEntitySnapshots(): Array<{ entityKey: string; payload: any }> {
   if (typeof localStorage === 'undefined') return [];
   const items: Array<{ entityKey: string; payload: any }> = [];
+  const keys = new Set<string>(kvKeys());
+  // small settings keys may still live in localStorage
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
-    if (k && k.startsWith(STORAGE_PREFIX)) {
-      const entityKey = k.replace(STORAGE_PREFIX, '');
-      try {
-        items.push({ entityKey, payload: JSON.parse(localStorage.getItem(k) || '[]') });
-      } catch {
-        // skip non-json
-      }
+    if (k && k.startsWith(STORAGE_PREFIX)) keys.add(k);
+  }
+  for (const k of keys) {
+    const entityKey = k.replace(STORAGE_PREFIX, '');
+    try {
+      items.push({ entityKey, payload: JSON.parse(kvGetItem(k) ?? localStorage.getItem(k) ?? '[]') });
+    } catch {
+      // skip non-json
     }
   }
   const compRaw = localStorage.getItem(COMPANY_KEY);
@@ -303,6 +322,32 @@ export function getAllLocalEntitySnapshots(): Array<{ entityKey: string; payload
     }
   }
   return items;
+}
+
+function applyIncomingDelta(entityKey: string, delta: { upsert?: any; deletedId?: string } | undefined, sourceLabel: string) {
+  if (!delta) return;
+  try {
+    const raw = kvGetItem(`${STORAGE_PREFIX}${entityKey}`);
+    let list: any[] = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(list)) list = [];
+    if (delta.deletedId) {
+      list = list.filter((x) => x?.id !== delta.deletedId);
+    } else if (delta.upsert && delta.upsert.id) {
+      const idx = list.findIndex((x) => x?.id === delta.upsert.id);
+      if (idx >= 0) {
+        // never let an older record overwrite a newer local one
+        if (Number(list[idx]?.rowVersion || 0) > Number(delta.upsert.rowVersion || 0)) return;
+        list[idx] = delta.upsert;
+      } else {
+        list.unshift(delta.upsert);
+      }
+    } else {
+      return;
+    }
+    applyIncomingEntityData(entityKey, list, sourceLabel, 'BROADCAST');
+  } catch {
+    // a malformed delta must never break the receiving tab
+  }
 }
 
 function applyIncomingEntityData(entityKey: string, payload: any, sourceLabel: string, transport: SyncEventItem['transport']) {
@@ -318,8 +363,8 @@ function applyIncomingEntityData(entityKey: string, payload: any, sourceLabel: s
         window.dispatchEvent(new CustomEvent('idham_company_updated', { detail: companyObj }));
       }
     } else {
-      localStorage.setItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(payload ?? []));
-      void mirrorToIndexedDb(entityKey, payload ?? []);
+      kvSetItem(`${STORAGE_PREFIX}${entityKey}`, JSON.stringify(payload ?? []));
+      scheduleMirror(entityKey);
       window.dispatchEvent(new CustomEvent(`idham_${entityKey}_updated`, { detail: payload ?? [] }));
     }
     window.dispatchEvent(new CustomEvent('idham_entity_mutation', { detail: { entityKey, remote: true, sourceLabel } }));
@@ -373,6 +418,12 @@ function setupBroadcastChannel() {
       _peers.set(msg.tabId, Date.now());
       updatePeerCount();
       applyIncomingEntityData(msg.entityKey, msg.payload, `تبويب آخر (${msg.tabId.slice(-4)})`, 'BROADCAST');
+    }
+    if (msg.type === 'ENTITY_DELTA') {
+      // Delta sync: only the changed record travels between tabs (not the whole collection).
+      _peers.set(msg.tabId, Date.now());
+      updatePeerCount();
+      applyIncomingDelta(msg.entityKey, msg.delta, `تبويب آخر (${msg.tabId.slice(-4)})`);
     }
   };
   try {
@@ -767,11 +818,15 @@ export function saveRealtimeConfig(next: Partial<RealtimeConfig>) {
   emitChange();
 }
 
-export function notifyRealtimeEntityWrite(entityKey: string, payload: any) {
+export function notifyRealtimeEntityWrite(entityKey: string, payload: any, delta?: { upsert?: any; deletedId?: string }) {
   if (typeof window === 'undefined' || _isApplyingRemote) return;
-  void mirrorToIndexedDb(entityKey, payload);
+  scheduleMirror(entityKey);
   try {
-    _channel?.postMessage({ type: 'ENTITY_UPDATE', tabId: TAB_ID, entityKey, payload });
+    if (delta && (delta.upsert || delta.deletedId)) {
+      _channel?.postMessage({ type: 'ENTITY_DELTA', tabId: TAB_ID, entityKey, delta });
+    } else {
+      _channel?.postMessage({ type: 'ENTITY_UPDATE', tabId: TAB_ID, entityKey, payload });
+    }
   } catch {
     // ignore broadcast issues
   }

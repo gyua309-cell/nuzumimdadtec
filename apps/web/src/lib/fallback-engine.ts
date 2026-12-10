@@ -1,5 +1,5 @@
 import { getStoredCompany } from './storage-company';
-import { defaultFiscalPeriodsList, getEntityList, nextDocNo, saveEntityItem, uid } from './local-store';
+import { defaultFiscalPeriodsList, getEntityList, getEntityVersion, getOperationScopeId, isInOperationScope, nextDocNo, saveEntityItem, uid } from './local-store';
 import {
   buildEnrichedAccountsTree,
   computeDynamicAccountStatement,
@@ -363,7 +363,14 @@ export function saveOverheadPolicy(patch: { method?: string; rate?: string | num
 // ---------------------------------------------------------------------------
 // 4. Normalized Accounts, Exchange Rates & Period Guards
 // ---------------------------------------------------------------------------
+let _normAccMemo: { key: string; result: any[] } | null = null;
+
 export function getNormalizedAccounts(opts: { asOf?: string } = {}): any[] {
+  // Memoized only inside one engine operation: valid until accounts / journals / statement lines are written.
+  const memoKey = !opts.asOf && isInOperationScope()
+    ? `${getOperationScopeId()}|${getEntityVersion('accounts')}|${getEntityVersion('journal_entries')}|${getEntityVersion('statement_lines')}`
+    : null;
+  if (memoKey && _normAccMemo && _normAccMemo.key === memoKey) return _normAccMemo.result.slice();
   const raw = getEntityList<any>('accounts', defaultAccountsList);
   const byCode = new Map(raw.map((a) => [a.code, a]));
   const merged = [...raw];
@@ -371,7 +378,9 @@ export function getNormalizedAccounts(opts: { asOf?: string } = {}): any[] {
     if (!byCode.has(d.code)) merged.push(d);
   }
   const jes = getEntityList<any>('journal_entries', []).filter((j) => j.status === 'POSTED');
-  return buildEnrichedAccountsTree(merged, jes, opts);
+  const result = buildEnrichedAccountsTree(merged, jes, opts);
+  _normAccMemo = memoKey ? { key: memoKey, result } : null;
+  return memoKey ? result.slice() : result;
 }
 
 export function getBaseCurrencyCode(): string {
